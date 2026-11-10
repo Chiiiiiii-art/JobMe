@@ -376,7 +376,8 @@ def test_jev_math_and_mock():
     assert fit_martech in ("high", "medium"), f"Expected high/medium for MarTech, got {fit_martech}"
 
     # 6. Verify heuristic score on hardware under rubric.md: Business & Tech must be 0.0
-    rubric_user = parse_rubric_file("rubric.md")
+    rubric_target = "rubric.md" if (os.path.exists("rubric.md") or os.path.exists("config/rubric.md")) else "rubric.example.md"
+    rubric_user = parse_rubric_file(rubric_target)
     hw_scored = client.evaluate_job(hw_job, rubric_user, dry_run=True)
     biz_tech_score = next(ds.score for ds in hw_scored.dimension_scores if any(k in ds.name for k in ["商業", "技術"]))
     assert biz_tech_score == 0.0, f"Expected 0.0 for pure hardware circuit in Business & Tech, got {biz_tech_score}"
