@@ -16,6 +16,46 @@ load_dotenv(override=True)
 logger = logging.getLogger("jobme.jev")
 
 
+class JevFatalError(RuntimeError):
+    """Raised when remote Jev/DeepSeek decision engines fail or return invalid results."""
+    pass
+
+
+def _parse_json_relaxed(content: str) -> dict:
+    """Parse JSON from LLM output, repairing missing trailing closing braces if truncated."""
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"```\s*$", "", cleaned, flags=re.MULTILINE).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+        candidate = m.group(1) if m else cleaned
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            # Repair missing trailing '}' when model drops closing brace(s) at end of single-line JSON
+            in_str = False
+            escaped = False
+            depth = 0
+            for ch in candidate:
+                if escaped:
+                    escaped = False
+                elif ch == "\\" and in_str:
+                    escaped = True
+                elif ch == '"':
+                    in_str = not in_str
+                elif not in_str:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+            if 0 < depth <= 4:
+                return json.loads(candidate + ("}" * depth))
+            raise
+
+
 @dataclass
 class JevProvider:
     name: str
@@ -74,8 +114,8 @@ class JevClient:
         active_names = [p.name for p in self.providers]
         if self.deepseek_key:
             active_names.append("DeepSeek-Fallback")
-        active_names.append("Heuristic-Local")
-        logger.info(f"[Jev] 決策引擎啟動，多級容錯鏈: {' -> '.join(active_names)}")
+        chain_desc = " -> ".join(active_names) if active_names else "(無可用遠端供應商)"
+        logger.info(f"[Jev] 決策引擎啟動，多級容錯鏈: {chain_desc}")
 
     def _warn_degradation(self, provider_name: str, reason: str) -> None:
         if provider_name not in self._provider_degraded_warned:
@@ -87,10 +127,14 @@ class JevClient:
                     domain="llm_quota",
                 )
 
-    def _post_decision(self, payload: dict) -> Optional[dict]:
-        """Try providers in priority order with instant failover on 429/quota errors."""
+    def _post_decision(self, payload: dict) -> dict:
+        """Try providers in priority order; fail fast with JevFatalError if all remote engines fail."""
+        errors: List[str] = []
+        failed_primary: Optional[Tuple[str, str]] = None
+
         for p in self.providers:
             if p.disabled:
+                errors.append(f"{p.name}: {p.disabled_reason}")
                 continue
 
             headers = {
@@ -106,7 +150,6 @@ class JevClient:
                 for qk, qv in p_payload.get("questions", {}).items():
                     qc = dict(qv)
                     if qc.get("type") == "score" and isinstance(qc.get("criteria"), dict):
-                        # Convert dict criteria {"0": "...", "1": "..."} to list
                         sorted_items = sorted(qc["criteria"].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else kv[0])
                         qc["criteria"] = [val for _, val in sorted_items]
                     q_copy[qk] = qc
@@ -117,7 +160,13 @@ class JevClient:
                     try:
                         resp = self.session.post(p.api_url, json=p_payload, headers=headers, timeout=25)
                         if resp.status_code == 200:
-                            return resp.json()
+                            data = resp.json()
+                            if isinstance(data, dict) and "answers" in data:
+                                if failed_primary:
+                                    self._warn_degradation(*failed_primary)
+                                return data
+                            errors.append(f"{p.name}: 回應缺少 answers 欄位")
+                            break
 
                         err_text = resp.text
                         is_quota_err = (
@@ -133,52 +182,51 @@ class JevClient:
                             logger.warning(
                                 f"[Jev] 供應商 {p.name} 額度超限或不可用 ({p.disabled_reason})，自動封鎖並切換至下一備援供應商。"
                             )
-                            self._warn_degradation(p.name, p.disabled_reason)
-                            break  # Break inner retry, try next provider immediately
+                            failed_primary = (p.name, p.disabled_reason)
+                            errors.append(f"{p.name}: {p.disabled_reason}")
+                            break
 
-                        logger.warning(f"[Jev] 供應商 {p.name} HTTP {resp.status_code}: {err_text[:120]}")
+                        msg = f"HTTP {resp.status_code}: {err_text[:120]}"
+                        logger.warning(f"[Jev] 供應商 {p.name} {msg}")
                         if attempt == 0 and resp.status_code in (500, 502, 503, 504):
                             time.sleep(1.5)
                             continue
+                        errors.append(f"{p.name}: {msg}")
                         break
                     except (requests.exceptions.RequestException, requests.exceptions.Timeout) as ex:
                         if attempt == 0:
                             time.sleep(1.5)
                             continue
                         logger.warning(f"[Jev] 供應商 {p.name} 連線超時: {ex}")
+                        errors.append(f"{p.name}: {ex}")
                         break
             except Exception as e:
                 logger.warning(f"[Jev] 供應商 {p.name} 呼叫異常: {e}")
+                errors.append(f"{p.name}: {e}")
                 continue
 
         # If all Jev providers fail, attempt DeepSeek structured JSON decision fallback
         if self.deepseek_key:
-            if not getattr(self, "_deepseek_fallback_warned", False):
-                self._deepseek_fallback_warned = True
-                self.has_degraded = True
-                if self.notifier:
-                    self.notifier.notify_error(
-                        title="Jev 主決策鏈不可用 (已切換至 DeepSeek 備援)",
-                        error_msg="主決策供應商額度超限或未配置，系統已自動降級至 DeepSeek 結構化決策備援。",
-                        domain="llm_quota",
-                    )
             try:
                 ds_res = self._call_deepseek_decision(payload)
                 if ds_res:
                     self.has_degraded = True
+                    if not getattr(self, "_deepseek_fallback_warned", False):
+                        self._deepseek_fallback_warned = True
+                        if self.notifier:
+                            self.notifier.notify_error(
+                                title="Jev 主決策鏈不可用 (已切換至 DeepSeek 備援)",
+                                error_msg="主決策供應商額度超限或未配置，系統已自動降級至 DeepSeek 結構化決策備援。",
+                                domain="llm_quota",
+                            )
                     return ds_res
+                errors.append("DeepSeek: 回應為空或缺少 answers")
             except Exception as ex:
                 self.has_degraded = True
                 logger.warning(f"[Jev] DeepSeek 結構化決策備援調用失敗: {ex}")
-                if self.notifier and not getattr(self, "_deepseek_call_failed_warned", False):
-                    self._deepseek_call_failed_warned = True
-                    self.notifier.notify_error(
-                        title="Jev DeepSeek 決策備援調用失敗",
-                        error_msg=f"DeepSeek 調用或解析失敗: {ex}\n系統即將嘗試退回本地啟發式規則備援。",
-                        domain="jev_deepseek_err",
-                    )
+                errors.append(f"DeepSeek: {ex}")
 
-        return None
+        raise JevFatalError("遠端決策引擎全數失敗: " + ("; ".join(errors) if errors else "未配置任何 API 金鑰"))
 
     def _call_deepseek_decision(self, payload: dict) -> Optional[dict]:
         if not self.deepseek_key:
@@ -194,7 +242,13 @@ class JevClient:
             q_type = q_info.get("type", "choice")
             instructions = q_info.get("instructions", "")
             criteria = q_info.get("criteria", {})
-            crit_str = json.dumps(criteria, ensure_ascii=False) if isinstance(criteria, (dict, list)) else str(criteria)
+            if q_type == "score" and isinstance(criteria, list):
+                criteria_obj = {str(i): c for i, c in enumerate(criteria)}
+                crit_str = json.dumps(criteria_obj, ensure_ascii=False)
+            elif isinstance(criteria, (dict, list)):
+                crit_str = json.dumps(criteria, ensure_ascii=False)
+            else:
+                crit_str = str(criteria)
             q_descriptions.append(f"- Question ID: '{q_id}' (Type: {q_type})\n  Instructions: {instructions}\n  Criteria: {crit_str}")
 
         joined_q = "\n".join(q_descriptions)
@@ -207,12 +261,14 @@ Given the target position facts and candidate profile below, evaluate each quest
 [QUESTIONS TO EVALUATE]
 {joined_q}
 
-Return ONLY a valid JSON object matching this schema:
+Return ONLY a valid single JSON object matching this schema.
+For "score" questions, "probabilities" keys MUST be the string indices "0", "1", ... from Criteria.
+For "choice" questions, "probabilities" keys MUST match the choice keys from Criteria.
 {{
   "answers": {{
     "<question_id>": {{
-      "choice": "<best choice string matching criteria>",
-      "score": <numeric score level>,
+      "choice": "<best choice or level index>",
+      "score": <numeric index or score>,
       "confidence": <float 0.0 to 1.0>,
       "probabilities": {{
         "<choice or level_idx>": <probability 0.0 to 1.0>
@@ -232,23 +288,13 @@ Return ONLY a valid JSON object matching this schema:
             "temperature": 0.0,
         }
         resp = self.session.post(f"{self.deepseek_url}/chat/completions", json=req_body, headers=headers, timeout=20)
-        if resp.status_code == 200:
-            content = resp.json()["choices"][0]["message"]["content"].strip()
-            if content.startswith("```"):
-                content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)
-                content = re.sub(r"```\s*$", "", content, flags=re.MULTILINE).strip()
-            try:
-                parsed = json.loads(content)
-            except Exception:
-                # Fallback: extract JSON substring between outer braces
-                m = re.search(r"(\{.*\})", content, re.DOTALL)
-                if m:
-                    parsed = json.loads(m.group(1))
-                else:
-                    raise
-            if "answers" in parsed:
-                return parsed
-        return None
+        if resp.status_code != 200:
+            raise ValueError(f"HTTP {resp.status_code}: {resp.text[:150]}")
+        content = resp.json()["choices"][0]["message"]["content"].strip()
+        parsed = _parse_json_relaxed(content)
+        if not isinstance(parsed, dict) or "answers" not in parsed:
+            raise ValueError(f"DeepSeek 回應缺少 answers: {content[:120]}")
+        return parsed
 
     def build_state(self, job: Job, profile_text: str = "") -> str:
         parts = [
@@ -267,56 +313,6 @@ Return ONLY a valid JSON object matching this schema:
 
         return "\n\n".join(parts)
 
-    def _heuristic_profile_fit(self, job: Job, profile_text: str) -> Tuple[str, float]:
-        """Deterministic heuristic for candidate fit when Jev API is unavailable or dry run."""
-        title_lower = (job.title or "").lower()
-        job_text = f"{job.title} {job.description} {job.requirements}".lower()
-
-        # 1. Non-IT / Unrelated domains
-        unrelated_kws = [
-            "餐廳", "襄理", "門市", "店長", "廚師", "牛舌", "餐飲", "接待", "櫃檯", "總務", "工友",
-            "出納", "業務推廣", "電話行銷", "保險經紀", "模特", "演員", "剪輯", "拍攝", "社群小編"
-        ]
-        if any(k in title_lower for k in unrelated_kws):
-            return "unrelated", 0.95
-
-        # 2. Pure hardware / physical electronics / circuits
-        hardware_kws = [
-            "電路", "基頻", "射頻", "pcb", "layout", "光通訊", "晶圓", "ic設計", "半導體製程",
-            "硬體測試", "治具", "通訊模組", "零件測試"
-        ]
-        if any(k in title_lower for k in hardware_kws) and not any(k in title_lower for k in ["軟體", "數據", "資料", "software", "data"]):
-            return "unrelated", 0.95
-
-        # 3. Pure HR / Public Relations without tech
-        hr_pr_kws = ["人資", "招募", "talent acquisition", "媒體公關", "公關", "hr intern"]
-        if any(k in title_lower for k in hr_pr_kws) and not any(k in title_lower for k in ["系統", "軟體", "數據", "data"]):
-            return "unrelated", 0.9
-
-        # 4. Pure IT Maintenance / PC repair
-        if any(k in title_lower for k in ["資訊維運", "電腦維護", "it支援", "網管", "helpdesk", "pc維修", "裝機"]):
-            return "low", 0.85
-
-        # 5. Strong Software / Data / Analytics / MIS / FinTech matches in title
-        high_kws = [
-            "軟體", "數據", "資料", "演算法", "前端", "後端", "全端", "ai", "machine learning",
-            "python", "sql", "金融科技", "fintech", "數據分析", "商業分析", "系統分析",
-            "software", "data analyst", "data engineer", "backend", "frontend", "developer",
-            "資訊工程", "資訊管理", "mis", "系統工程", "tech intern"
-        ]
-        if any(k in title_lower for k in high_kws):
-            return "high", 0.9
-
-        # 6. Check full text for strong software/data/tech presence
-        has_deep_tech = any(k in job_text for k in [
-            "python", "sql", "api", "git", "機器學習", "etl", "資料庫", "演算法",
-            "軟體開發", "金融科技", "tech", "資訊系統", "軟體工程", "數據分析", "系統架構"
-        ])
-        if has_deep_tech:
-            return "medium", 0.8
-
-        return "low", 0.7
-
     def evaluate_profile_fit(
         self,
         job: Job,
@@ -330,9 +326,11 @@ Return ONLY a valid JSON object matching this schema:
         if not profile_text:
             return "high", 1.0, {}
 
-        if dry_run or not (self.providers or self.deepseek_key):
-            fit, conf = self._heuristic_profile_fit(job, profile_text)
-            return fit, conf, {fit: 1.0}
+        if dry_run:
+            return "medium", 1.0, {"medium": 1.0}
+
+        if not (self.providers or self.deepseek_key):
+            raise JevFatalError("未配置任何 Jev 或 DeepSeek 決策金鑰，無法執行 Stage 1 適配度評估。")
 
         state_parts = [
             f"# JOB EVALUATION TARGET\n- Title: {job.title}\n- Company: {job.company}",
@@ -363,29 +361,69 @@ Return ONLY a valid JSON object matching this schema:
         }
 
         data = self._post_decision(payload)
-        if data and "answers" in data:
-            ans = data.get("answers", {}).get("candidate_fit", {})
-            probs = ans.get("probabilities", {})
-            confidence = float(ans.get("confidence", 1.0))
-            if probs:
-                best_choice = max(probs.items(), key=lambda kv: float(kv[1]))[0]
-                return best_choice.lower(), confidence, probs
-            choice = ans.get("choice") or ans.get("answer")
-            if choice:
-                return str(choice).lower(), confidence, probs
+        ans = data.get("answers", {}).get("candidate_fit", {})
+        probs = ans.get("probabilities", {})
+        confidence = float(ans.get("confidence", 1.0))
+        valid_fits = {"unrelated", "low", "medium", "high"}
+        if probs:
+            best_choice = str(max(probs.items(), key=lambda kv: float(kv[1]))[0]).lower()
+            if best_choice in valid_fits:
+                return best_choice, confidence, probs
+        choice = str(ans.get("choice") or ans.get("answer") or "").lower()
+        if choice in valid_fits:
+            return choice, confidence, probs
+        raise JevFatalError(f"Stage 1 回傳無效適配度結果: {ans}")
 
-        # Fallback to local heuristic if all remote APIs failed
-        self.has_degraded = True
-        logger.info(f"  ↳ [Jev 遠端決策全數不可用] 啟動本地啟發式決策備援: {job.title}")
-        if self.notifier and not getattr(self, "_heuristic_fallback_warned", False):
-            self._heuristic_fallback_warned = True
-            self.notifier.notify_error(
-                title="Jev 遠端決策全數不可用 (降級為本地啟發式決策)",
-                error_msg=f"遠端模型 (Jev / DeepSeek) 全數不可用或解析失敗。\n已啟動本地關鍵字啟發式規則備援進行職缺適配度把關。",
-                domain="jev_heuristic_fallback",
-            )
-        fit, conf = self._heuristic_profile_fit(job, profile_text)
-        return fit, conf, {fit: 1.0}
+    @staticmethod
+    def _map_score_probabilities(dim: Any, ans: dict) -> Tuple[Dict[int, float], int]:
+        """Map provider probability dict (by index, point value, or criterion label) to level indices."""
+        probs_dict = ans.get("probabilities") or {}
+        n = len(dim.level_points)
+        parsed_probs: Dict[int, float] = {i: 0.0 for i in range(n)}
+
+        if isinstance(probs_dict, dict) and probs_dict:
+            str_keys = {str(k).strip(): float(v) for k, v in probs_dict.items()}
+            if all(k.isdigit() and 0 <= int(k) < n for k in str_keys):
+                for k, v in str_keys.items():
+                    parsed_probs[int(k)] = v
+            else:
+                # Match point keys (e.g. "15", "20", "25") or criterion title strings
+                pt_map = {}
+                for i, pts in enumerate(dim.level_points):
+                    pt_map[str(pts)] = i
+                    if pts == int(pts):
+                        pt_map[str(int(pts))] = i
+
+                if any(k in pt_map for k in str_keys):
+                    for k, v in str_keys.items():
+                        if k in pt_map:
+                            parsed_probs[pt_map[k]] += v
+                else:
+                    crit_titles = [
+                        c.split(":", 1)[0].split("(", 1)[0].strip().lower()
+                        for c in dim.criteria
+                    ]
+                    for k, v in str_keys.items():
+                        kl = k.split("(", 1)[0].strip().lower()
+                        for i, ct in enumerate(crit_titles):
+                            if kl and (kl == ct or kl in ct or ct in kl):
+                                parsed_probs[i] += v
+                                break
+
+        best_idx = max(range(n), key=lambda i: parsed_probs[i]) if n else 0
+        best_prob = parsed_probs.get(best_idx, 0.0)
+
+        if best_prob <= 0.0 and n:
+            choice_str = str(ans.get("choice") or "").split("(", 1)[0].strip().lower()
+            if choice_str:
+                for i, c in enumerate(dim.criteria):
+                    ct = c.split(":", 1)[0].split("(", 1)[0].strip().lower()
+                    if choice_str == ct or choice_str in ct or ct in choice_str:
+                        parsed_probs[i] = 1.0
+                        return parsed_probs, i
+            raise JevFatalError(f"維度 '{dim.name}' 回傳無法映射的機率分佈: {ans}")
+
+        return parsed_probs, best_idx
 
     def evaluate_job(
         self,
@@ -446,22 +484,12 @@ Return ONLY a valid JSON object matching this schema:
                     probabilities={0: 1.0},
                     level_points=dim.level_points,
                 )
-        elif not (self.providers or self.deepseek_key):
-            # No remote API available, use baseline conservative score
-            for dim in other_dims:
-                mid_idx = len(dim.level_points) // 2
-                score = dim.level_points[mid_idx] if dim.level_points else 0.0
-                evaluated_other_scores[dim.id] = DimensionScore(
-                    name=dim.name,
-                    max_points=dim.max_points,
-                    score=score,
-                    confidence=0.5,
-                    probabilities={mid_idx: 1.0},
-                    level_points=dim.level_points,
-                )
         elif not other_dims:
             evaluated_other_scores = {}
         else:
+            if not (self.providers or self.deepseek_key):
+                raise JevFatalError("未配置任何 Jev 或 DeepSeek 決策金鑰，無法執行 Stage 2 評分。")
+
             questions: Dict[str, Any] = {}
             for dim in other_dims:
                 dim_prompt = dim.name_en or dim.name
@@ -478,55 +506,23 @@ Return ONLY a valid JSON object matching this schema:
             }
 
             data = self._post_decision(payload)
-            if data and "answers" in data:
-                answers = data.get("answers", {})
-                for dim in other_dims:
-                    ans = answers.get(dim.id, {})
-                    probs_dict = ans.get("probabilities", {})
-                    confidence = float(ans.get("confidence", 1.0))
-                    parsed_probs: Dict[int, float] = {}
+            answers = data.get("answers", {})
+            for dim in other_dims:
+                ans = answers.get(dim.id)
+                if not isinstance(ans, dict):
+                    raise JevFatalError(f"決策回應缺少維度 '{dim.id}' ({dim.name}) 結果: {answers}")
+                confidence = float(ans.get("confidence", 1.0))
+                parsed_probs, best_idx = self._map_score_probabilities(dim, ans)
+                discrete_score = dim.level_points[best_idx] if dim.level_points else 0.0
 
-                    best_idx = 0
-                    best_prob = -1.0
-                    for idx, pts in enumerate(dim.level_points):
-                        prob = float(probs_dict.get(str(idx), 0.0))
-                        parsed_probs[idx] = prob
-                        if prob > best_prob:
-                            best_prob = prob
-                            best_idx = idx
-
-                    discrete_score = dim.level_points[best_idx] if dim.level_points else 0.0
-
-                    evaluated_other_scores[dim.id] = DimensionScore(
-                        name=dim.name,
-                        max_points=dim.max_points,
-                        score=discrete_score,
-                        confidence=confidence,
-                        probabilities=parsed_probs,
-                        level_points=dim.level_points,
-                    )
-            else:
-                # Local conservative heuristic scoring if all remote APIs failed
-                self.has_degraded = True
-                logger.info(f"  ↳ [Jev 評分遠端全數不可用] 使用安全基準分數留存待覆核: {job.title}")
-                if self.notifier and not getattr(self, "_heuristic_scoring_warned", False):
-                    self._heuristic_scoring_warned = True
-                    self.notifier.notify_error(
-                        title="Jev 評分遠端全數不可用 (使用安全基準分留存)",
-                        error_msg="遠端評分模型不可用，系統已使用安全基準分數留存待覆核。",
-                        domain="jev_heuristic_score",
-                    )
-                for dim in other_dims:
-                    mid_idx = len(dim.level_points) // 2
-                    score = dim.level_points[mid_idx] if dim.level_points else 0.0
-                    evaluated_other_scores[dim.id] = DimensionScore(
-                        name=dim.name,
-                        max_points=dim.max_points,
-                        score=score,
-                        confidence=0.5,
-                        probabilities={mid_idx: 1.0},
-                        level_points=dim.level_points,
-                    )
+                evaluated_other_scores[dim.id] = DimensionScore(
+                    name=dim.name,
+                    max_points=dim.max_points,
+                    score=discrete_score,
+                    confidence=confidence,
+                    probabilities=parsed_probs,
+                    level_points=dim.level_points,
+                )
 
         # 3. Assemble all dimensions in rubric definition order
         dim_scores: List[DimensionScore] = []

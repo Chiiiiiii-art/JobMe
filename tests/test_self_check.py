@@ -22,7 +22,7 @@ from jobme.company_enricher import CompanyEnricher, CompanyProfile
 from jobme.db import clear_db, get_connection, init_db, is_job_seen, save_evaluation, save_job
 from jobme.detail_fetcher import JobDetailFetcher
 from jobme.exporter import append_scored_jobs_to_csv, clear_records
-from jobme.jev import JevClient
+from jobme.jev import JevClient, JevFatalError, _parse_json_relaxed
 from jobme.models import DimensionScore, Job, ScoredJob
 from jobme.rubric import filter_job_hard, get_tier_points, parse_rubric_file
 
@@ -126,6 +126,22 @@ def test_hard_filter():
     )
     passed, reason = filter_job_hard(job_wrong_dist, config)
     assert not passed and "行政區" in reason, f"Should reject non-target district: {reason}"
+
+    # Overseas & English Taiwan locations (Cake regression)
+    config_tw = parse_rubric_file("rubric.example.md")
+    config_tw.regions = ["台北市", "新北市"]
+    for bad_loc in ["Singapore", "Indonesia / Jakarta, Jakarta, Indonesia", "Ho Chi Minh, Vietnam", "未提供"]:
+        j_bad = Job(platform="cake", job_id="bad", title="Data Intern", company="Co", location=bad_loc, salary="面議", url="")
+        ok, _ = filter_job_hard(j_bad, config_tw)
+        assert not ok, f"Overseas/missing location {bad_loc!r} must be rejected"
+
+    j_tp_en = Job(platform="cake", job_id="ok1", title="Data Intern", company="Co", location="Taipei City, Taiwan", salary="面議", url="")
+    assert filter_job_hard(j_tp_en, config_tw)[0], "English Taipei City, Taiwan must pass"
+
+    config_tp_only = parse_rubric_file("rubric.example.md")
+    config_tp_only.regions = ["台北市"]
+    j_nt_en = Job(platform="cake", job_id="nt1", title="Data Intern", company="Co", location="New Taipei City, Taiwan", salary="面議", url="")
+    assert not filter_job_hard(j_nt_en, config_tp_only)[0], "New Taipei must NOT match 台北市-only filter"
     print("  -> Hard filter passed!")
 
 
@@ -344,47 +360,65 @@ def test_jev_math_and_mock():
         if saved_ts_key is not None:
             os.environ["TYPESAFE_API_KEY"] = saved_ts_key
 
-    # Test Profile Gatekeeper (eliminating non-IT roles while preserving Data/Software)
+    # Test Fail-Fast behavior: NO local keyword fallback or baseline scoring on missing/failed APIs
     dummy_profile = "資訊管理系學生，熟悉 Python, SQL, 資料分析與後端開發。"
-    
-    # 1. Non-IT restaurant role
-    fnb_job = Job(platform="104", job_id="f1", title="餐廳襄理（起薪41K）", company="麥當勞", location="台北市", salary="月薪41000", url="")
-    fit_fnb, _, _ = client.evaluate_profile_fit(fnb_job, dummy_profile, dry_run=True)
-    assert fit_fnb == "unrelated", f"Expected unrelated for restaurant, got {fit_fnb}"
-
-    # 2. Hardware circuit role
-    hw_job = Job(platform="104", job_id="h1", title="5G行動裝置基頻電路設計工程師", company="仁寶電腦", location="台北市", salary="月薪35000", url="")
-    fit_hw, _, _ = client.evaluate_profile_fit(hw_job, dummy_profile, dry_run=True)
-    assert fit_hw == "unrelated", f"Expected unrelated for hardware circuit, got {fit_hw}"
-
-    # 3. IT PC maintenance role
-    it_support_job = Job(platform="104", job_id="s1", title="【學生實習】資訊維運實習工程師 全台營運據點", company="仁大資訊", location="新北市", salary="面議", url="")
-    fit_it, _, _ = client.evaluate_profile_fit(it_support_job, dummy_profile, dry_run=True)
-    assert fit_it == "low", f"Expected low for IT hardware maintenance, got {fit_it}"
-
-    # 4. Target Software / Data role
     tech_job = Job(platform="104", job_id="t1", title="軟體開發實習生", company="星展銀行", location="台北市", salary="月薪35000", url="")
-    fit_tech, _, _ = client.evaluate_profile_fit(tech_job, dummy_profile, dry_run=True)
-    assert fit_tech in ("high", "medium"), f"Expected high/medium for software intern, got {fit_tech}"
 
-    # 5. Marketing with Data / Python (MarTech should NOT be mistakenly killed)
-    martech_job = Job(
-        platform="104", job_id="m1", title="行銷數據分析實習生", company="某科技公司",
-        location="台北市", salary="面議", url="", description="負責行銷漏斗數據分析，撰寫 Python / SQL 撈取會員行為特徵。"
-    )
-    fit_martech, _, _ = client.evaluate_profile_fit(martech_job, dummy_profile, dry_run=True)
-    assert fit_martech in ("high", "medium"), f"Expected high/medium for MarTech, got {fit_martech}"
+    # dry_run=True returns deterministic stub without API call
+    fit_dry, _, _ = client.evaluate_profile_fit(tech_job, dummy_profile, dry_run=True)
+    assert fit_dry in ("high", "medium", "low", "unrelated")
 
-    # 6. Verify heuristic score on hardware under rubric.md: Business & Tech must be 0.0
+    # dry_run=False with no API keys MUST raise JevFatalError (no local heuristic!)
+    saved_or = os.environ.pop("OPENROUTER_API_KEY", None)
+    saved_ts = os.environ.pop("TYPESAFE_API_KEY", None)
+    saved_ds = os.environ.pop("DEEPSEEK_API_KEY", None)
+    try:
+        empty_client = JevClient(api_key="")
+        raised_s1 = False
+        try:
+            empty_client.evaluate_profile_fit(tech_job, dummy_profile, dry_run=False)
+        except JevFatalError:
+            raised_s1 = True
+        assert raised_s1, "evaluate_profile_fit must raise JevFatalError instead of local keyword fallback"
+
+        raised_s2 = False
+        try:
+            empty_client.evaluate_job(tech_job, config, dry_run=False)
+        except JevFatalError:
+            raised_s2 = True
+        assert raised_s2, "evaluate_job must raise JevFatalError instead of baseline scoring"
+    finally:
+        if saved_or is not None:
+            os.environ["OPENROUTER_API_KEY"] = saved_or
+        if saved_ts is not None:
+            os.environ["TYPESAFE_API_KEY"] = saved_ts
+        if saved_ds is not None:
+            os.environ["DEEPSEEK_API_KEY"] = saved_ds
+
+    # Test DeepSeek truncated JSON repair (missing trailing '}') and Stage 2 label mapping
+    truncated = '{"answers":{"candidate_fit":{"choice":"low","score":1,"confidence":0.82,"probabilities":{"unrelated":0.12,"low":0.82,"medium":0.06,"high":0.0}}}'
+    parsed = _parse_json_relaxed(truncated)
+    assert parsed["answers"]["candidate_fit"]["choice"] == "low"
+
     rubric_target = "rubric.md" if (os.path.exists("rubric.md") or os.path.exists("config/rubric.md")) else "rubric.example.md"
     rubric_user = parse_rubric_file(rubric_target)
-    hw_scored = client.evaluate_job(hw_job, rubric_user, dry_run=True)
-    biz_tech_score = next(ds.score for ds in hw_scored.dimension_scores if any(k in ds.name for k in ["商業", "技術"]))
-    assert biz_tech_score == 0.0, f"Expected 0.0 for pure hardware circuit in Business & Tech, got {biz_tech_score}"
-    assert hw_scored.total_score < rubric_user.notify_threshold, f"Hardware job should not qualify: {hw_scored.total_score}"
+    biz_dim = next(d for d in rubric_user.dimensions if any(k in d.name for k in ["商業", "技術"]))
+    mapped_probs, best_idx = JevClient._map_score_probabilities(
+        biz_dim,
+        {"choice": "Pure Business & Strategy Track", "probabilities": {"Edge Interface Level": 0.05, "Pure Business & Strategy Track": 0.82}},
+    )
+    assert biz_dim.level_points[best_idx] == 20.0, f"Expected 20.0, got {biz_dim.level_points[best_idx]}"
+
+    # Unmappable zero probabilities must raise JevFatalError (never silently score 0.0)
+    raised_zero = False
+    try:
+        JevClient._map_score_probabilities(biz_dim, {"probabilities": {"unknown_key": 0.0}})
+    except JevFatalError:
+        raised_zero = True
+    assert raised_zero, "Unmappable probabilities must raise JevFatalError"
 
     print(f"  -> Jev evaluation calculated: {scored.total_score} points (Qualified: {scored.is_qualified})")
-    print("  -> Jev calculation, OpenCode detection, and Profile Gatekeeper passed!")
+    print("  -> Jev fail-fast, JSON repair, and probability mapping passed!")
 
 
 def test_csv_exporter():

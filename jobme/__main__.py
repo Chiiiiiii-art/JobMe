@@ -29,7 +29,7 @@ from .db import (
     update_job_status,
 )
 from .exporter import append_profile_fit_to_csv, append_scored_jobs_to_csv, clear_records
-from .jev import JevClient
+from .jev import JevClient, JevFatalError
 from .models import DimensionScore, Job, ScoredJob
 from .notifier import DiscordNotifier
 from .rubric import (
@@ -324,6 +324,9 @@ def main():
         logger.info(f"🔄 啟動常駐守護程序模式 (Daemon Mode)，每隔 {state.interval_seconds} 秒 ({state.interval_seconds // 60} 分鐘) 執行一次完整監控流程...")
         state.next_run = datetime.fromtimestamp(time.time() + state.interval_seconds)
         while True:
+            if state.fatal_halted:
+                logger.critical("偵測到致命異常旗標，徹底終止常駐程序。")
+                sys.exit(1)
             if not state.is_paused:
                 with state.lock:
                     if state.is_busy:
@@ -335,11 +338,25 @@ def main():
                     # Dynamically reload rubric.md on every iteration
                     active_config = parse_rubric_file(rubric_file)
                     run_pipeline(args, active_config, rubric_file)
+                except (JevFatalError, TranslationFatalError) as e:
+                    logger.critical(f"發生致命決策異常，徹底終止常駐程序: {e}")
+                    with state.lock:
+                        state.is_paused = True
+                        state.fatal_halted = True
+                        state.next_run = None
+                    try:
+                        DiscordNotifier().notify_error(
+                            title="JobMe 已終止運作 (決策引擎異常)",
+                            error_msg=f"{e}\n\n已立即終止程序執行（無本地關鍵字備援）。請檢查金鑰、額度或模型回應後重啟。",
+                            domain="fatal_halt",
+                        )
+                    except Exception:
+                        pass
+                    sys.exit(1)
                 except Exception as e:
                     logger.error(f"常駐排程執行發生例外異常: {e}", exc_info=True)
                     try:
                         import traceback
-                        from .notifier import DiscordNotifier
                         DiscordNotifier().notify_error(
                             title="常駐排程執行例外異常",
                             error_msg=f"{e}\n\nTraceback:\n{traceback.format_exc()[-500:]}",
@@ -351,16 +368,32 @@ def main():
                     with state.lock:
                         state.is_busy = False
                         state.last_run = datetime.now()
-                        state.next_run = datetime.fromtimestamp(time.time() + state.interval_seconds)
+                        if not state.fatal_halted:
+                            state.next_run = datetime.fromtimestamp(time.time() + state.interval_seconds)
 
             logger.info(f"💤 進入待機，每隔 {state.interval_seconds} 秒巡檢 (可隨時從 Discord 按鈕暫停或立即觸發)...")
             elapsed = 0
             while elapsed < state.interval_seconds:
+                if state.fatal_halted:
+                    logger.critical("偵測到致命異常旗標，徹底終止常駐程序。")
+                    sys.exit(1)
                 time.sleep(2)
                 if not state.is_paused:
                     elapsed += 2
     else:
-        run_pipeline(args, config, rubric_file)
+        try:
+            run_pipeline(args, config, rubric_file)
+        except (JevFatalError, TranslationFatalError) as e:
+            logger.critical(f"發生致命決策異常，徹底終止執行: {e}")
+            try:
+                DiscordNotifier().notify_error(
+                    title="JobMe 已終止運作 (決策引擎異常)",
+                    error_msg=f"{e}\n\n已立即終止程序執行（無本地關鍵字備援）。請檢查金鑰、額度或模型回應後重啟。",
+                    domain="fatal_halt",
+                )
+            except Exception:
+                pass
+            sys.exit(1)
 
 
 def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
@@ -521,11 +554,10 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
             detail_fetcher.fetch_job_detail(job)
             try:
                 fit_level, fit_conf, fit_probs = jev_client.evaluate_profile_fit(job, profile_en, dry_run=args.dry_run)
+            except JevFatalError:
+                raise
             except Exception as e:
-                logger.error(f"[Jev] Profile Gatekeeper 評估異常: {e}")
-                notifier.notify_error("Jev Profile 適配度評估異常", f"{e}\n{traceback.format_exc()[-400:]}", platform=job.platform)
-                logger.warning(f"  ↳ [Jev 異常放棄測量] 略過此職缺: {job.title} @ {job.company}")
-                continue
+                raise JevFatalError(f"Profile Gatekeeper 評估異常 ({job.title} @ {job.company}): {e}") from e
 
             # Always save Jev profile evaluation details for user audit
             save_profile_fit(job, fit_level, fit_conf, fit_probs)
@@ -557,7 +589,6 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
     evaluated_count = 0
     notified_count = 0
     all_scored_jobs: List[ScoredJob] = []
-    translation_halted = False
     try:
         # Fast parallel warmup of translations & company enrichment (ONLY FOR PASSED JOBS!)
         if profile_passed_jobs:
@@ -596,10 +627,10 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
                     company_profile=company_prof,
                     profile_fit=fit_level if fit_level != "unspecified" else None,
                 )
+            except JevFatalError:
+                raise
             except Exception as e:
-                logger.error(f"[Jev] 評分流程異常: {e}")
-                notifier.notify_error("Jev 評分流程異常", str(e), platform=job.platform)
-                continue
+                raise JevFatalError(f"Jev 評分流程異常 ({job.title} @ {job.company}): {e}") from e
             evaluated_count += 1
 
             # Check retention condition: base_threshold or save_all
@@ -630,33 +661,24 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
                         mark_notified(job.platform, job.job_id)
                         notified_count += 1
                         logger.info("  ↳ ✅ 已成功推播至 Discord!")
-    except TranslationFatalError as tfe:
-        translation_halted = True
-        logger.error(f"[Translator] 轉譯服務硬中斷: {tfe}")
-        notifier.notify_error(
-            title="Google 轉譯速率超限 (429 安全中止)",
-            error_msg=f"{tfe}\n\n依安全防護策略已立即終止本輪評估。",
-            domain="translation_limit",
-        )
-
-    # Export to CSV if enabled
-    if config.export_csv and all_scored_jobs:
-        append_scored_jobs_to_csv(all_scored_jobs, "records.csv")
-        logger.info(f"已將 {len(all_scored_jobs)} 筆評分紀錄寫入 records.csv。")
+    except TranslationFatalError:
+        raise
+    finally:
+        # Flush any already-evaluated jobs to CSV even if a mid-run fatal error aborts the loop
+        if config.export_csv and all_scored_jobs:
+            append_scored_jobs_to_csv(all_scored_jobs, "records.csv")
+            logger.info(f"已將 {len(all_scored_jobs)} 筆評分紀錄寫入 records.csv。")
 
     # Send run summary
     degradations = []
     if getattr(jev_client, "has_degraded", False):
-        degradations.append("Jev 評分 API 異常 (已停止無效評估，無 Mock 備援)")
+        degradations.append("Jev 主決策鏈降級 (已切換至備援模型完成評估)")
     if getattr(enricher, "has_degraded", False):
         degradations.append("DeepSeek 企業分級已降級為資本額推估 (失去 AI 背景研究，權威性可能失準)")
-    if translation_halted:
-        degradations.append("Google 轉譯速率超限 (429)，已主動終止後續評估以保護 Token")
-    else:
-        if getattr(translator, "used_deepseek", False):
-            degradations.append("Google 轉譯受限，已降級至 DeepSeek 備援轉譯")
-        if getattr(translator, "has_degraded", False):
-            degradations.append("轉譯服務異常 (Google 與 DeepSeek 均失敗，降級為中文原文直通)")
+    if getattr(translator, "used_deepseek", False):
+        degradations.append("Google 轉譯受限，已降級至 DeepSeek 備援轉譯")
+    if getattr(translator, "has_degraded", False):
+        degradations.append("轉譯服務異常 (Google 與 DeepSeek 均失敗，降級為中文原文直通)")
 
     summary_data = {
         "total_scraped": len(scraped_jobs),

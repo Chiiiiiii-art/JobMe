@@ -276,6 +276,16 @@ class JobDetailFetcher:
                         clean_c = re.split(r"\s*[|｜]\s*", str(c_name))[0].strip()
                         job.company = clean_c or str(c_name).strip()
 
+                    raw_locs = job_data.get("locations") or []
+                    loc_names = []
+                    for loc_item in raw_locs:
+                        if isinstance(loc_item, dict):
+                            ln = (loc_item.get("full_name") or loc_item.get("full_name_en") or "").strip()
+                            if ln and ln not in loc_names:
+                                loc_names.append(ln)
+                    if loc_names:
+                        job.location = " / ".join(loc_names)
+
                     job.description = clean_lines("\n\n".join(parts))
                     self._persist_to_db(job)
         except Exception as e:

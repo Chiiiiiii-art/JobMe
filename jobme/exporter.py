@@ -143,7 +143,7 @@ def clear_records(file_path: str = DEFAULT_CSV_PATH) -> None:
     """Clear CSV records export file."""
     if os.path.exists(file_path):
         os.remove(file_path)
-    if os.path.exists(DEFAULT_PROFILE_FITS_CSV_PATH):
+    if file_path == DEFAULT_CSV_PATH and os.path.exists(DEFAULT_PROFILE_FITS_CSV_PATH):
         os.remove(DEFAULT_PROFILE_FITS_CSV_PATH)
 
 

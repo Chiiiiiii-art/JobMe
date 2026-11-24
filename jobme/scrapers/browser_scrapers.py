@@ -1,9 +1,10 @@
 from __future__ import annotations
 from datetime import datetime
+import json
 import logging
 import re
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
@@ -544,6 +545,25 @@ class BrowserScraperManager:
                         raise RuntimeError(err_msg)
 
                     soup = BeautifulSoup(html, "html.parser")
+                    # Extract structured job entities from Next.js SSR payload when available (page 1 / full reload)
+                    entity_by_slug: Dict[str, dict] = {}
+                    next_script = soup.find("script", id="__NEXT_DATA__")
+                    if next_script and next_script.string:
+                        try:
+                            nd = json.loads(next_script.string)
+                            raw_ents = (
+                                nd.get("props", {})
+                                .get("pageProps", {})
+                                .get("initialState", {})
+                                .get("jobSearch", {})
+                                .get("entityByPathId", {})
+                            )
+                            for ent in raw_ents.values():
+                                if isinstance(ent, dict) and ent.get("path"):
+                                    entity_by_slug[str(ent["path"])] = ent
+                        except Exception:
+                            pass
+
                     links = soup.find_all("a", href=re.compile(r"/(?:companies/[^/]+/)?jobs/([^/?]+)$"))
                     if not links:
                         break
@@ -565,21 +585,46 @@ class BrowserScraperManager:
                         if not title or len(title) < 2:
                             continue
 
-                        parent = a.find_parent("div", class_=re.compile(r"JobSearchItem|Card|Item|item")) or a.parent
-                        c_elem = parent.find("a", href=re.compile(r"/companies/[^/]+$")) if parent else None
-                        raw_c = c_elem.get_text(strip=True) if c_elem else (comp_slug or "未知公司")
+                        parent = (
+                            a.find_parent("div", class_=re.compile(r"contentRow|JobSearchItem|Card|Item|item|wrapper"))
+                            or a.parent
+                        )
+                        comp_texts = [
+                            el.get_text(strip=True)
+                            for el in parent.find_all("a", href=re.compile(r"/companies/[^/]+$"))
+                            if el.get_text(strip=True)
+                        ] if parent else []
+                        ent = entity_by_slug.get(jid, {})
+                        ent_comp = ent.get("page", {}).get("name") if isinstance(ent.get("page"), dict) else ""
+                        raw_c = (comp_texts[0] if comp_texts else "") or ent_comp or comp_slug or "未知公司"
                         # Clean company name from promotional/event subtitle (e.g. "公司名稱｜活動名稱")
                         company = re.split(r"\s*[|｜]\s*", raw_c)[0].strip() or raw_c
 
                         card_text = parent.get_text(separator=" \n ", strip=True) if parent else ""
-                        loc = "台北市"
+                        # Never default to "台北市": extract structured Cake location chips or SSR locations
+                        loc_links = [
+                            el.get_text(strip=True)
+                            for el in parent.find_all("a", href=re.compile(r"/jobs/in-"))
+                            if el.get_text(strip=True)
+                        ] if parent else []
+                        if loc_links:
+                            loc = " / ".join(dict.fromkeys(loc_links))
+                        elif isinstance(ent.get("locations"), list) and ent["locations"]:
+                            loc = " / ".join(str(x).strip() for x in ent["locations"] if str(x).strip()) or "未提供"
+                        else:
+                            loc = "未提供"
+                            for line in card_text.split("\n"):
+                                ls = line.strip()
+                                if any(c in ls for c in ["台北", "新北", "桃園", "新竹", "台中", "台南", "高雄", "Taipei", "Taoyuan", "Hsinchu", "Singapore", "Indonesia", "Vietnam", "Japan", "India"]):
+                                    loc = ls
+                                    break
+
                         salary = "面議"
                         for line in card_text.split("\n"):
                             ls = line.strip()
-                            if any(c in ls for c in ["台北", "新北", "桃園", "新竹", "台中", "台南", "高雄"]):
-                                loc = ls
-                            elif any(s in ls for s in ["TWD", "時薪", "月薪", "面議", "NT$", "/ 小時", "/ 月"]):
+                            if any(s in ls for s in ["TWD", "USD", "IDR", "SGD", "VND", "時薪", "月薪", "面議", "NT$", "/ 小時", "/ 月"]):
                                 salary = ls
+                                break
 
                         link = f"https://www.cake.me{href}" if href.startswith("/") else href
 

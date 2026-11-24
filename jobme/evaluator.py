@@ -346,15 +346,11 @@ class JobEvaluatorService:
         profile_en = self.get_profile_en()
         fit_level = "unspecified"
         if profile_en:
-            try:
-                fit_level, fit_conf, fit_probs = self.jev_client.evaluate_profile_fit(
-                    job, profile_en, dry_run=False
-                )
-                save_profile_fit(job, fit_level, fit_conf, fit_probs, db_path=self.db_path)
-                append_profile_fit_to_csv(job, fit_level, fit_conf, fit_probs)
-            except Exception as e:
-                logger.error(f"[Evaluator] Profile Fit 評估失敗: {e}")
-                fit_level = "medium"
+            fit_level, fit_conf, fit_probs = self.jev_client.evaluate_profile_fit(
+                job, profile_en, dry_run=False
+            )
+            save_profile_fit(job, fit_level, fit_conf, fit_probs, db_path=self.db_path)
+            append_profile_fit_to_csv(job, fit_level, fit_conf, fit_probs)
 
             if fit_level in ("unrelated", "low"):
                 logger.info(

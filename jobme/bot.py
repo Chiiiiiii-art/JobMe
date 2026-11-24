@@ -427,6 +427,7 @@ class PipelineState:
     def __init__(self, interval_seconds: int = 3600):
         self.interval_seconds = interval_seconds
         self.is_paused = False
+        self.fatal_halted = False
         self.is_busy = False
         self.last_run: Optional[datetime] = None
         self.next_run: Optional[datetime] = None
@@ -439,6 +440,8 @@ class PipelineState:
 
     def trigger_run(self) -> tuple[bool, str]:
         with self.lock:
+            if self.fatal_halted:
+                return False, "🛑 系統先前已因致命異常終止運作，請檢查金鑰/API 狀態後重啟程式。"
             if self.is_busy:
                 return False, "⚠️ 系統目前正在執行巡檢中，請稍候再試。"
             self.is_busy = True
@@ -447,11 +450,28 @@ class PipelineState:
         return True, "🚀 已手動觸發巡檢流程！"
 
     def _execute_pipeline(self):
+        from .jev import JevFatalError
+        from .translator import TranslationFatalError
         try:
             self.last_run = datetime.now()
             logger.info("[Scheduler] 手動/排程觸發執行 run_pipeline...")
             if self.pipeline_fn and self.args and self.config and self.rubric_file:
                 self.pipeline_fn(self.args, self.config, self.rubric_file)
+        except (JevFatalError, TranslationFatalError) as e:
+            logger.critical(f"[Scheduler] 發生致命決策異常，立即停止排程運作: {e}")
+            with self.lock:
+                self.is_paused = True
+                self.fatal_halted = True
+                self.next_run = None
+            try:
+                from .notifier import DiscordNotifier
+                DiscordNotifier().notify_error(
+                    "JobMe 已終止運作 (決策引擎異常)",
+                    f"{e}\n\n已全面停止執行並暫停後續排程（無本地關鍵字備援）。請修正設定或額度後重啟。",
+                    domain="fatal_halt",
+                )
+            except Exception:
+                pass
         except Exception as e:
             import traceback
             tb = traceback.format_exc()
@@ -465,7 +485,7 @@ class PipelineState:
         finally:
             with self.lock:
                 self.is_busy = False
-                if not self.is_paused:
+                if not self.is_paused and not self.fatal_halted:
                     self.next_run = datetime.fromtimestamp(time.time() + self.interval_seconds)
 
 

@@ -125,7 +125,7 @@ class JobTranslator:
 
             try:
                 en = self._translate_google_api(to_trans)
-                if not en:
+                if not en and time.time() >= self._rate_limit_until:
                     time.sleep(0.15)
                     try:
                         en = self.translator.translate(to_trans)
@@ -207,6 +207,15 @@ class JobTranslator:
             elif resp.status_code == 429:
                 logger.warning("Google API (gtx) 達到 429 速率限制")
                 self._rate_limit_until = time.time() + 180.0
+                self.has_degraded = True
+                if not self._rate_limit_warned:
+                    self._rate_limit_warned = True
+                    if self.notifier:
+                        self.notifier.notify_error(
+                            title="Google 翻譯速率受限 (429)",
+                            error_msg="Google API (gtx) 觸發 429 限制，自動切換至 DeepSeek 備援轉譯。",
+                            domain="translation_quota",
+                        )
         except Exception as e:
             logger.debug(f"Google API 端點轉譯失敗: {e}")
         return None

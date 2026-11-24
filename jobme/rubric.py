@@ -187,10 +187,32 @@ def filter_job_hard(job: Job, config: RubricConfig) -> Tuple[bool, str]:
     if any(m in title_lower for m in dummy_markers) or any(m in comp_lower for m in dummy_markers):
         return False, f"排除測試或無效職缺: {job.title} @ {job.company}"
 
-    # 2. Location filter
+    # 2. Location filter (supports Chinese and English city names e.g. Cake's "Taipei City, Taiwan")
     loc = (job.location or "").replace("臺", "台")
+    loc_lower = loc.lower()
+    region_en_aliases = {
+        "台北市": ["taipei city", "taipei, taiwan", "taipei"],
+        "新北市": ["new taipei"],
+        "桃園市": ["taoyuan"],
+        "新竹市": ["hsinchu"],
+        "新竹縣": ["hsinchu"],
+        "台中市": ["taichung"],
+        "台南市": ["tainan"],
+        "高雄市": ["kaohsiung"],
+        "基隆市": ["keelung"],
+    }
+
+    def _matches_region(reg: str) -> bool:
+        if reg in loc:
+            return True
+        aliases = region_en_aliases.get(reg, [])
+        if not aliases:
+            return False
+        check_str = loc_lower.replace("new taipei", "") if reg == "台北市" else loc_lower
+        return any(a in check_str for a in aliases)
+
     target_regions = [r.replace("臺", "台") for r in config.regions] if config.regions else []
-    if target_regions and not any(r in loc for r in target_regions):
+    if target_regions and not any(_matches_region(r) for r in target_regions):
         return False, f"地點不符指定地區 ({job.location} 不在 {config.regions})"
 
     if config.districts and "區" in loc:
