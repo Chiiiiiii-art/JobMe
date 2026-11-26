@@ -4,7 +4,8 @@ import json
 import logging
 import re
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
@@ -35,6 +36,28 @@ AREA_MAP_104 = {
     "新屋區": "6001005005", "觀音區": "6001005006", "桃園區": "6001005007", "龜山區": "6001005008",
     "八德區": "6001005009", "大溪區": "6001005010", "復興區": "6001005011", "大園區": "6001005012",
     "蘆竹區": "6001005013",
+    # 其他縣市 (供地毯搜尋統一 regions 對應)
+    "宜蘭縣": "6001003000",
+    "基隆市": "6001004000",
+    "新竹市": "6001006000",
+    "新竹縣": "6001006000",
+    "新竹縣市": "6001006000",
+    "苗栗縣": "6001007000",
+    "台中市": "6001008000",
+    "彰化縣": "6001010000",
+    "南投縣": "6001011000",
+    "雲林縣": "6001012000",
+    "嘉義市": "6001013000",
+    "嘉義縣": "6001013000",
+    "嘉義縣市": "6001013000",
+    "台南市": "6001014000",
+    "高雄市": "6001016000",
+    "屏東縣": "6001018000",
+    "台東縣": "6001019000",
+    "花蓮縣": "6001020000",
+    "澎湖縣": "6001021000",
+    "金門縣": "6001022000",
+    "連江縣": "6001023000",
 }
 
 
@@ -172,12 +195,12 @@ class BrowserScraperManager:
             raw_areas = [a.strip() for a in str(custom_params["area"]).split(",") if a.strip()]
         elif config.districts:
             for d in config.districts:
-                code = AREA_MAP_104.get(d)
+                code = AREA_MAP_104.get(d.replace("臺", "台"))
                 if code and code not in raw_areas:
                     raw_areas.append(code)
         elif config.regions:
             for r in config.regions:
-                code = AREA_MAP_104.get(r)
+                code = AREA_MAP_104.get(r.replace("臺", "台"))
                 if code and code not in raw_areas:
                     raw_areas.append(code)
 
@@ -875,3 +898,721 @@ class BrowserScraperManager:
             input("👉 通過各頁面驗證後，請在此處按 [Enter] 鍵繼續儲存並關閉瀏覽器...")
             context.close()
             print("✅ 瀏覽器 Cookie 已成功保存至:", self.user_data_dir)
+
+    @staticmethod
+    def _parse_104_item(item: dict) -> Optional[Job]:
+        if not isinstance(item, dict):
+            return None
+        jid = str(item.get("jobNo") or item.get("jobId") or "")
+        if not jid:
+            return None
+        link = item.get("link", {}).get("job", "") if isinstance(item.get("link"), dict) else ""
+        if link.startswith("//"):
+            link = f"https:{link}"
+        raw_tags = item.get("tags", [])
+        norm_tags: List[str] = []
+        if isinstance(raw_tags, dict):
+            for v in raw_tags.values():
+                if isinstance(v, dict):
+                    desc = str(v.get("desc", "")).strip()
+                    if desc:
+                        norm_tags.append(desc)
+                elif isinstance(v, str) and v.strip():
+                    norm_tags.append(v.strip())
+        elif isinstance(raw_tags, list):
+            for t in raw_tags:
+                if isinstance(t, str) and t.strip():
+                    norm_tags.append(t.strip())
+                elif isinstance(t, dict):
+                    desc = str(t.get("desc", "") or t.get("name", "")).strip()
+                    if desc:
+                        norm_tags.append(desc)
+        return Job(
+            platform="104",
+            job_id=jid,
+            title=item.get("jobName", ""),
+            company=item.get("custName", ""),
+            location=item.get("jobAddrNoDesc", ""),
+            salary=item.get("salaryDesc", "面議"),
+            url=link,
+            description="",
+            tags=norm_tags,
+            published_at=str(item.get("appearDate", "")),
+        )
+
+    @staticmethod
+    def _parse_cake_soup(soup: BeautifulSoup) -> List[Job]:
+        entity_by_slug: Dict[str, dict] = {}
+        page_company_name = ""
+        next_script = soup.find("script", id="__NEXT_DATA__")
+        if next_script and next_script.string:
+            try:
+                nd = json.loads(next_script.string)
+                page_props = nd.get("props", {}).get("pageProps", {})
+                if isinstance(page_props.get("company"), dict):
+                    page_company_name = str(page_props["company"].get("name") or "").strip()
+                init_state = page_props.get("initialState", {})
+                for key in ("jobSearch", "companyJobSearch"):
+                    raw_ents = init_state.get(key, {}).get("entityByPathId", {})
+                    if isinstance(raw_ents, dict):
+                        for ent in raw_ents.values():
+                            if isinstance(ent, dict) and ent.get("path"):
+                                entity_by_slug[str(ent["path"])] = ent
+            except Exception:
+                pass
+
+        parsed: List[Job] = []
+        seen = set()
+        for a in soup.find_all("a", href=re.compile(r"/(?:companies/[^/]+/)?jobs/([^/?]+)$")):
+            href = a.get("href", "")
+            m = re.search(r"/(?:companies/([^/]+)/)?jobs/([^/?]+)", href)
+            if not m:
+                continue
+            comp_slug, jid = m.group(1) or "", m.group(2)
+            if not jid or jid in seen:
+                continue
+            seen.add(jid)
+            title = a.get_text(strip=True)
+            if not title or len(title) < 2:
+                continue
+
+            parent = (
+                a.find_parent("div", class_=re.compile(r"contentRow|JobSearchItem|Card|Item|item|wrapper"))
+                or a.parent
+            )
+            comp_texts = [
+                el.get_text(strip=True)
+                for el in parent.find_all("a", href=re.compile(r"/companies/[^/]+$"))
+                if el.get_text(strip=True)
+            ] if parent else []
+            ent = entity_by_slug.get(jid, {})
+            ent_comp = ent.get("page", {}).get("name") if isinstance(ent.get("page"), dict) else ""
+            raw_c = (comp_texts[0] if comp_texts else "") or ent_comp or page_company_name or comp_slug or "未知公司"
+            company = re.split(r"\s*[|｜]\s*", raw_c)[0].strip() or raw_c
+
+            card_text = parent.get_text(separator=" \n ", strip=True) if parent else ""
+            loc_links = [
+                el.get_text(strip=True)
+                for el in parent.find_all("a", href=re.compile(r"/jobs/in-"))
+                if el.get_text(strip=True)
+            ] if parent else []
+            if loc_links:
+                loc = " / ".join(dict.fromkeys(loc_links))
+            elif isinstance(ent.get("locations"), list) and ent["locations"]:
+                loc = " / ".join(str(x).strip() for x in ent["locations"] if str(x).strip()) or "未提供"
+            else:
+                loc = "未提供"
+                for line in card_text.split("\n"):
+                    ls = line.strip()
+                    if any(c in ls for c in ["台北", "新北", "桃園", "新竹", "台中", "台南", "高雄", "Taipei", "Taoyuan", "Hsinchu", "Singapore", "Indonesia", "Vietnam", "Japan", "India"]):
+                        loc = ls
+                        break
+
+            salary = "面議"
+            for line in card_text.split("\n"):
+                ls = line.strip()
+                if any(s in ls for s in ["TWD", "USD", "IDR", "SGD", "VND", "時薪", "月薪", "面議", "NT$", "/ 小時", "/ 月"]):
+                    salary = ls
+                    break
+
+            link = f"https://www.cake.me{href}" if href.startswith("/") else href
+            card_tags = []
+            if parent:
+                for tag_el in parent.find_all(class_=re.compile(r"tag|Tag|Badge|badge|Label|label")):
+                    tag_txt = tag_el.get_text(strip=True)
+                    if tag_txt and tag_txt not in card_tags and len(tag_txt) < 30:
+                        card_tags.append(tag_txt)
+            # Also propagate structured Cake job_types (e.g. "internship") into tags for reliable matching
+            raw_jt = ent.get("job_types") or ent.get("job_type") or ent.get("employment_types")
+            if isinstance(raw_jt, str) and raw_jt.lower() == "internship" and "internship" not in card_tags:
+                card_tags.append("internship")
+            elif isinstance(raw_jt, list) and any(str(x).lower() == "internship" for x in raw_jt) and "internship" not in card_tags:
+                card_tags.append("internship")
+
+            parsed.append(
+                Job(
+                    platform="cake",
+                    job_id=jid,
+                    title=title,
+                    company=company,
+                    location=loc,
+                    salary=salary,
+                    url=link,
+                    description="",
+                    tags=card_tags,
+                )
+            )
+        return parsed
+
+    @staticmethod
+    def _parse_1111_soup(soup: BeautifulSoup, is_intern: bool) -> List[Job]:
+        items = soup.find_all("div", class_=re.compile(r"job-card|job_item|job-item"))
+        parsed: List[Job] = []
+        seen = set()
+        for it in items:
+            a = it.find("a", href=re.compile(r"/job/\d+"))
+            if not a:
+                continue
+            href = a.get("href", "")
+            jid_m = re.search(r"/job/(\d+)", href)
+            jid = jid_m.group(1) if jid_m else href
+            if not jid or jid in seen:
+                continue
+            seen.add(jid)
+
+            title = a.get_text(strip=True)
+            c_elem = it.find("a", href=re.compile(r"/corp/")) or it.find("a", class_=re.compile(r"organ|company"))
+            raw_c = c_elem.get_text(strip=True) if c_elem else "未知公司"
+            if any(m in title or m in raw_c for m in ["測試專用", "請勿應徵", "測試職缺"]):
+                continue
+            company = re.split(r"\s*[|｜]\s*", raw_c)[0].strip()
+            company = re.sub(r"[\(（]\s*(?:內部徵才|內部招募|總部徵才)\s*[\)）]", "", company).strip()
+            link = f"https://www.1111.com.tw{href}" if href.startswith("/") else href
+
+            card_text = it.get_text(separator=" \n ", strip=True)
+            if any(k in card_text for k in ["已下架", "已結束", "已額滿", "結束徵才"]) or "⏳" in title:
+                continue
+
+            loc = ""
+            salary = "面議"
+            for line in card_text.split("\n"):
+                ls = line.strip()
+                if not loc and any(c in ls for c in ["台北", "新北", "桃園", "新竹", "台中", "台南", "高雄", "基隆", "苗栗", "彰化", "南投", "雲林", "嘉義", "屏東", "宜蘭", "花蓮", "台東"]):
+                    loc = ls
+                if salary == "面議" and any(s_kw in ls for s_kw in ["時薪", "月薪", "年薪"]):
+                    salary = ls
+            if not loc:
+                loc = "未提供"
+
+            desc_elem = it.find("p")
+            card_desc = desc_elem.get_text("\n", strip=True) if desc_elem else ""
+            full_desc = f"【工作內容與職責】\n{card_desc}" if card_desc else ""
+
+            parsed.append(
+                Job(
+                    platform="1111",
+                    job_id=jid,
+                    title=title,
+                    company=company or raw_c,
+                    location=loc,
+                    salary=salary,
+                    url=link,
+                    description=full_desc,
+                    tags=["實習"] if (is_intern or "實習" in title) else [],
+                )
+            )
+        return parsed
+
+    def scrape_companies(
+        self,
+        targets: List[Any],
+        config: RubricConfig,
+        should_skip_fn: Optional[Callable[[str, str], bool]] = None,
+        active_platforms: Optional[List[str]] = None,
+        single_mode: bool = True,
+        cancel_event: Optional[Any] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        db_path: str = "jobs.db",
+    ) -> Tuple[List[Job], Dict[str, int], List[str], int]:
+        """
+        Carpet-search 104 / Cake / 1111 across targets using ONE shared Playwright persistent context.
+        Runs platform-by-platform so 104 keeps same-origin fetch() without page reloads and Cake scans
+        its non-WAF internship index + known company pages once across all targets.
+        """
+        from ..company_scan import company_matches_target, get_known_cake_slugs, is_internship_job
+        from ..category_mapper import get_1111_regions
+
+        plats = [p.strip().lower() for p in (active_platforms or ["104", "cake", "1111"])]
+        counts: Dict[str, int] = {p: 0 for p in plats if p in ("104", "cake", "1111")}
+        blocked_platforms: set[str] = set()
+        failed_platforms: List[str] = []
+        all_jobs: List[Job] = []
+        seen_keys: set[tuple[str, str]] = set()
+        targets_completed = 0
+
+        def _is_cancelled() -> bool:
+            return bool(cancel_event and cancel_event.is_set())
+
+        def _emit(msg: str) -> None:
+            if progress_cb:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
+
+        def _mark_blocked(plat_key: str, display_name: str, reason: str) -> None:
+            if plat_key not in blocked_platforms:
+                blocked_platforms.add(plat_key)
+                if display_name not in failed_platforms:
+                    failed_platforms.append(display_name)
+                logger.warning(f"[{display_name}] 地毯搜尋遇到防爬阻擋，本輪跳過剩餘目標: {reason}")
+                if self.notifier:
+                    self.notifier.notify_error(
+                        f"{display_name} 地毯搜尋受阻 (Cloudflare)",
+                        f"{reason}\n建議執行 `python jobme.py --setup-browser` 重新驗證 Cookie。",
+                        platform=plat_key,
+                        domain=f"cf_{plat_key}",
+                    )
+
+        area_batches = self._get_104_area_batches(config, None)
+        c0_str = ",".join(get_1111_regions(config))
+        max_104_pages = 5 if single_mode else 3
+        max_1111_pages = 3 if single_mode else 2
+        cake_index_pages = 8 if single_mode else 10
+
+        with sync_playwright() as p:
+            try:
+                context = self._get_context(p)
+            except Exception:
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=self.user_data_dir,
+                    headless=False,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--window-position=-2400,-2400",
+                        "--window-size=1280,800",
+                    ],
+                    ignore_default_args=["--enable-automation"],
+                    viewport={"width": 1280, "height": 800},
+                )
+
+            try:
+                page = context.new_page()
+
+                # 1. 104 Phase (navigate once to 104 search origin, then fast in-page fetch())
+                if "104" in plats and not _is_cancelled():
+                    _emit("🌐 [104] 初始化搜尋工作階段...")
+                    try:
+                        page.goto("https://www.104.com.tw/jobs/search/", wait_until="domcontentloaded", timeout=20000)
+                        page.wait_for_timeout(2000)
+                        if "Just a moment" in (page.title() or ""):
+                            _mark_blocked("104", "104", "104 首頁遇到 Cloudflare 驗證頁面")
+                    except Exception as e:
+                        logger.warning(f"[104] 初始化搜尋頁異常: {e}")
+
+                    if "104" not in blocked_platforms:
+                        for idx, target in enumerate(targets, 1):
+                            if _is_cancelled() or "104" in blocked_platforms:
+                                break
+                            _emit(f"🌐 [104 {idx}/{len(targets)}] 掃描 `{target.display_name}`...")
+                            self._carpet_scrape_104(
+                                page=page,
+                                target=target,
+                                config=config,
+                                area_batches=area_batches,
+                                max_pages=max_104_pages,
+                                should_skip_fn=should_skip_fn,
+                                all_jobs=all_jobs,
+                                seen_keys=seen_keys,
+                                counts=counts,
+                                mark_blocked_fn=lambda msg: _mark_blocked("104", "104", msg),
+                                company_matches_fn=company_matches_target,
+                                is_intern_fn=is_internship_job,
+                                cancel_event=cancel_event,
+                            )
+                            targets_completed = max(targets_completed, idx)
+
+                # 2. Cake Phase (Solution A: non-WAF /jobs?job_types=internship index + known /companies/<slug>/jobs)
+                if "cake" in plats and not _is_cancelled():
+                    _emit(f"🍰 [Cake] 掃描公開實習總表（最多 {cake_index_pages} 頁）...")
+                    known_slugs = get_known_cake_slugs(targets, db_path=db_path)
+                    self._carpet_scrape_cake_solution_a(
+                        page=page,
+                        targets=targets,
+                        known_slugs=known_slugs,
+                        max_index_pages=cake_index_pages,
+                        should_skip_fn=should_skip_fn,
+                        all_jobs=all_jobs,
+                        seen_keys=seen_keys,
+                        counts=counts,
+                        mark_blocked_fn=lambda msg: _mark_blocked("cake", "Cake", msg),
+                        company_matches_fn=company_matches_target,
+                        is_intern_fn=is_internship_job,
+                        cancel_event=cancel_event,
+                        progress_cb=_emit,
+                    )
+
+                # 3. 1111 Phase
+                if "1111" in plats and not _is_cancelled():
+                    for idx, target in enumerate(targets, 1):
+                        if _is_cancelled() or "1111" in blocked_platforms:
+                            break
+                        _emit(f"🌐 [1111 {idx}/{len(targets)}] 掃描 `{target.display_name}`...")
+                        self._carpet_scrape_1111(
+                            page=page,
+                            target=target,
+                            c0_str=c0_str,
+                            max_pages=max_1111_pages,
+                            should_skip_fn=should_skip_fn,
+                            all_jobs=all_jobs,
+                            seen_keys=seen_keys,
+                            counts=counts,
+                            mark_blocked_fn=lambda msg: _mark_blocked("1111", "1111", msg),
+                            company_matches_fn=company_matches_target,
+                            is_intern_fn=is_internship_job,
+                            cancel_event=cancel_event,
+                        )
+                        targets_completed = max(targets_completed, idx)
+
+                if not _is_cancelled():
+                    targets_completed = len(targets)
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+        return all_jobs, counts, failed_platforms, targets_completed
+
+    def _carpet_scrape_104(
+        self,
+        page,
+        target,
+        config: RubricConfig,
+        area_batches: List[str],
+        max_pages: int,
+        should_skip_fn,
+        all_jobs: List[Job],
+        seen_keys: set,
+        counts: Dict[str, int],
+        mark_blocked_fn: Callable[[str], None],
+        company_matches_fn,
+        is_intern_fn,
+        cancel_event=None,
+    ) -> None:
+        queries: List[Tuple[str, bool]] = []
+        for q in target.search_queries:
+            queries.append((q, True))
+            queries.append((f"{q} 實習", False))
+            if q.isascii():
+                queries.append((f"{q} intern", False))
+
+        seen_q = set()
+        unique_queries: List[Tuple[str, bool]] = []
+        for q_str, is_nat in queries:
+            if (q_str, is_nat) not in seen_q:
+                seen_q.add((q_str, is_nat))
+                unique_queries.append((q_str, is_nat))
+
+        for q_str, is_native in unique_queries:
+            for area_str in area_batches:
+                if cancel_event and cancel_event.is_set():
+                    return
+                base_q: Dict[str, str] = {
+                    "keyword": q_str,
+                    "order": "16",
+                    "asc": "0",
+                    "mode": "s",
+                }
+                if is_native:
+                    base_q["kwop"] = "11"
+                    base_q["rostatus"] = "1024"
+                if area_str:
+                    base_q["area"] = area_str
+
+                total_pages = max_pages
+                for page_num in range(1, max_pages + 1):
+                    if page_num > total_pages or (cancel_event and cancel_event.is_set()):
+                        break
+                    page_q = dict(base_q)
+                    page_q["page"] = str(page_num)
+                    api_url = f"https://www.104.com.tw/jobs/search/api/jobs?{urlencode(page_q, safe=',')}"
+
+                    res_json = None
+                    try:
+                        # ponytail: in-page fetch() uses Chrome's native TLS fingerprint & session cookies cleanly.
+                        fetch_res = page.evaluate(
+                            """async (url) => {
+                                const r = await fetch(url, {headers: {'Accept': 'application/json, text/plain, */*'}});
+                                const text = await r.text();
+                                return {status: r.status, text};
+                            }""",
+                            api_url,
+                        )
+                        status_code = fetch_res.get("status", 0)
+                        if status_code == 200:
+                            res_json = json.loads(fetch_res.get("text") or "{}")
+                        elif status_code == 403:
+                            # Fallback once via full page navigation + response wait
+                            captured: List[dict] = []
+
+                            def _on_resp(r):
+                                if "/jobs/search/api/jobs" in r.url and r.status == 200:
+                                    try:
+                                        captured.append(r.json())
+                                    except Exception:
+                                        pass
+
+                            page.on("response", _on_resp)
+                            try:
+                                search_url = f"https://www.104.com.tw/jobs/search/?{urlencode(page_q, safe=',')}"
+                                page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                                for _ in range(12):
+                                    if captured or "Just a moment" in (page.title() or ""):
+                                        break
+                                    page.wait_for_timeout(500)
+                            finally:
+                                try:
+                                    page.remove_listener("response", _on_resp)
+                                except Exception:
+                                    pass
+
+                            if "Just a moment" in (page.title() or ""):
+                                mark_blocked_fn("104 遇到 Cloudflare 驗證頁面")
+                                return
+                            if captured:
+                                res_json = captured[0]
+                            else:
+                                logger.warning(f"[104] 403 重試仍未取得 API 資料 ({q_str})，跳過此查詢。")
+                                break
+                        else:
+                            logger.warning(f"[104] 地毯搜尋 HTTP {status_code} ({q_str})")
+                            break
+                    except Exception as e:
+                        logger.warning(f"[104] 地毯搜尋請求異常 ({q_str}): {e}")
+                        break
+
+                    if not isinstance(res_json, dict):
+                        break
+                    meta_pg = res_json.get("metadata", {}).get("pagination", {})
+                    if meta_pg.get("lastPage"):
+                        total_pages = min(max_pages, int(meta_pg["lastPage"]))
+
+                    raw_data = res_json.get("data", [])
+                    items = raw_data if isinstance(raw_data, list) else (raw_data.get("list", []) if isinstance(raw_data, dict) else [])
+                    if not items:
+                        break
+
+                    stop_older = False
+                    for item in items:
+                        if self._is_older_than_days(str(item.get("appearDate", "")), config.max_age_days):
+                            stop_older = True
+                            break
+                        job = self._parse_104_item(item)
+                        if not job:
+                            continue
+                        if not company_matches_fn(job.company, target):
+                            continue
+                        if not is_intern_fn(job, from_native_intern_filter=is_native):
+                            continue
+                        key = ("104", str(job.job_id))
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        if should_skip_fn and should_skip_fn("104", str(job.job_id)):
+                            continue
+                        all_jobs.append(job)
+                        counts["104"] = counts.get("104", 0) + 1
+
+                    if stop_older:
+                        break
+                    time.sleep(0.35)
+
+    def _carpet_scrape_cake_solution_a(
+        self,
+        page,
+        targets: List[Any],
+        known_slugs: List[tuple[Any, str]],
+        max_index_pages: int,
+        should_skip_fn,
+        all_jobs: List[Job],
+        seen_keys: set,
+        counts: Dict[str, int],
+        mark_blocked_fn: Callable[[str], None],
+        company_matches_fn,
+        is_intern_fn,
+        cancel_event=None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Solution A for Cake: avoid Cloudflare-gated ?q= routes; scan non-WAF /jobs?job_types=internship
+        pages once across all targets, plus direct /companies/<slug>/jobs pages for known slugs.
+        """
+        def _has_turnstile_block(html_text: str, page_title: str) -> bool:
+            has_cf = any("challenges.cloudflare.com" in f.url for f in page.frames)
+            return (
+                "Just a moment" in page_title
+                or "請稍候" in page_title
+                or has_cf
+                or "正在執行安全驗證" in (html_text[:2000] if html_text else "")
+            )
+
+        # Part 1: Global non-WAF internship index
+        hit_rate_limit = False
+        for page_idx in range(1, max_index_pages + 1):
+            if cancel_event and cancel_event.is_set():
+                return
+            url = f"https://www.cake.me/jobs?job_types=internship&page={page_idx}"
+            try:
+                resp = page.goto(url, wait_until="load", timeout=25000)
+                page.wait_for_timeout(1200)
+            except Exception as e:
+                logger.warning(f"[Cake] 實習總表第 {page_idx} 頁載入異常: {e}")
+                break
+
+            status = resp.status if resp else 200
+            if status == 429:
+                logger.warning("[Cake] 觸發 429 限流，暫停 6 秒後中止總表翻頁。")
+                time.sleep(6.0)
+                hit_rate_limit = True
+                break
+
+            html = page.content()
+            if _has_turnstile_block(html, page.title() or ""):
+                mark_blocked_fn("Cake 實習總表遇到 Cloudflare Turnstile WAF")
+                return
+
+            parsed = self._parse_cake_soup(BeautifulSoup(html, "html.parser"))
+            if not parsed:
+                break
+
+            for job in parsed:
+                if not any(company_matches_fn(job.company, t) for t in targets):
+                    continue
+                if not is_intern_fn(job, from_native_intern_filter=True):
+                    continue
+                key = ("cake", str(job.job_id))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                if should_skip_fn and should_skip_fn("cake", str(job.job_id)):
+                    continue
+                all_jobs.append(job)
+                counts["cake"] = counts.get("cake", 0) + 1
+
+            time.sleep(2.2)
+
+        if hit_rate_limit:
+            return
+
+        # Part 2: Direct company pages for known Cake slugs
+        visited_slugs = set()
+        for idx, (target, slug) in enumerate(known_slugs, 1):
+            if cancel_event and cancel_event.is_set():
+                return
+            if slug.lower() in visited_slugs:
+                continue
+            visited_slugs.add(slug.lower())
+            if progress_cb:
+                progress_cb(f"🍰 [Cake 公司直達 {idx}/{len(known_slugs)}] `{target.display_name}` (`/companies/{slug}`)...")
+
+            for page_idx in range(1, 3):
+                if cancel_event and cancel_event.is_set():
+                    return
+                comp_url = f"https://www.cake.me/companies/{quote(slug)}/jobs?page={page_idx}"
+                try:
+                    resp = page.goto(comp_url, wait_until="load", timeout=25000)
+                    page.wait_for_timeout(1200)
+                except Exception as e:
+                    logger.warning(f"[Cake] 公司頁載入異常 ({slug}): {e}")
+                    break
+
+                status = resp.status if resp else 200
+                if status == 404:
+                    break
+                if status == 429:
+                    logger.warning(f"[Cake] 公司頁 ({slug}) 觸發 429 限流，停止後續 Cake 請求。")
+                    return
+
+                html = page.content()
+                if _has_turnstile_block(html, page.title() or ""):
+                    mark_blocked_fn(f"Cake 公司頁 ({slug}) 遇到 Cloudflare Turnstile WAF")
+                    return
+
+                parsed = self._parse_cake_soup(BeautifulSoup(html, "html.parser"))
+                if not parsed:
+                    break
+
+                for job in parsed:
+                    if not company_matches_fn(job.company, target):
+                        continue
+                    if not is_intern_fn(job, from_native_intern_filter=False):
+                        continue
+                    key = ("cake", str(job.job_id))
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if should_skip_fn and should_skip_fn("cake", str(job.job_id)):
+                        continue
+                    all_jobs.append(job)
+                    counts["cake"] = counts.get("cake", 0) + 1
+
+                time.sleep(2.2)
+
+    def _carpet_scrape_1111(
+        self,
+        page,
+        target,
+        c0_str: str,
+        max_pages: int,
+        should_skip_fn,
+        all_jobs: List[Job],
+        seen_keys: set,
+        counts: Dict[str, int],
+        mark_blocked_fn: Callable[[str], None],
+        company_matches_fn,
+        is_intern_fn,
+        cancel_event=None,
+    ) -> None:
+        # ponytail: pass pure company query to 1111 ks= (space acts as OR and causes noisy results).
+        queries: List[Tuple[str, bool]] = []
+        for q in target.search_queries:
+            queries.append((q, True))
+            queries.append((q, False))
+
+        seen_q = set()
+        for q_str, is_native in queries:
+            if (q_str, is_native) in seen_q:
+                continue
+            seen_q.add((q_str, is_native))
+            route = "search/intern" if is_native else "search/job"
+
+            for page_idx in range(1, max_pages + 1):
+                if cancel_event and cancel_event.is_set():
+                    return
+                parts = [f"page={page_idx}", "col=ab", "sort=desc", f"ks={quote(q_str)}"]
+                if c0_str:
+                    parts.append(f"c0={c0_str}")
+                url = f"https://www.1111.com.tw/{route}?" + "&".join(parts)
+
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                    for _ in range(12):
+                        t = page.title() or ""
+                        if "1111" in t or "Just a moment" in t:
+                            break
+                        page.wait_for_timeout(500)
+                    try:
+                        page.wait_for_selector(".job-card, .job_item, .job-item, a[href*='/job/']", timeout=2000)
+                    except Exception:
+                        pass
+                except Exception as e:
+                    logger.warning(f"[1111] 載入異常 ({q_str}): {e}")
+                    break
+
+                soup = BeautifulSoup(page.content(), "html.parser")
+                parsed = self._parse_1111_soup(soup, is_intern=is_native)
+                title_now = page.title() or ""
+                has_cf = any("challenges.cloudflare.com" in f.url or "turnstile" in f.url for f in page.frames)
+                if not parsed and (has_cf or "Just a moment" in title_now or "Loading" in title_now):
+                    mark_blocked_fn("1111 遇到 Cloudflare Turnstile 驗證")
+                    return
+                if not parsed:
+                    break
+
+                for job in parsed:
+                    if not company_matches_fn(job.company, target):
+                        continue
+                    if not is_intern_fn(job, from_native_intern_filter=is_native):
+                        continue
+                    key = ("1111", str(job.job_id))
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if should_skip_fn and should_skip_fn("1111", str(job.job_id)):
+                        continue
+                    all_jobs.append(job)
+                    counts["1111"] = counts.get("1111", 0) + 1
+
+                time.sleep(0.5)

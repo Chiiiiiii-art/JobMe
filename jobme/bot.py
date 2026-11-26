@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 import requests
 import discord
@@ -429,6 +429,8 @@ class PipelineState:
         self.is_paused = False
         self.fatal_halted = False
         self.is_busy = False
+        self.current_task: str = ""
+        self.cancel_event = threading.Event()
         self.last_run: Optional[datetime] = None
         self.next_run: Optional[datetime] = None
         self.last_summary: Optional[dict] = None
@@ -443,11 +445,192 @@ class PipelineState:
             if self.fatal_halted:
                 return False, "🛑 系統先前已因致命異常終止運作，請檢查金鑰/API 狀態後重啟程式。"
             if self.is_busy:
-                return False, "⚠️ 系統目前正在執行巡檢中，請稍候再試。"
+                return False, f"⚠️ 系統目前正在執行「{self.current_task or '巡檢任務'}」，請稍候或先中止後再試。"
             self.is_busy = True
+            self.current_task = "例行巡檢"
+            self.cancel_event.clear()
 
         threading.Thread(target=self._execute_pipeline, daemon=True).start()
         return True, "🚀 已手動觸發巡檢流程！"
+
+    def request_cancel(self) -> tuple[bool, str]:
+        with self.lock:
+            if not self.is_busy:
+                return False, "目前沒有執行中的掃描任務。"
+            self.cancel_event.set()
+        return True, "⏹️ 已送出中止請求，將在當前步驟完成後安全停止並保留已完成結果。"
+
+    def _resolve_rubric(self) -> tuple[str, object]:
+        from .rubric import parse_rubric_file
+        candidates = [
+            self.rubric_file,
+            "config/rubric.md",
+            "rubric.md",
+            "config/rubric.example.md",
+            "rubric.example.md",
+        ]
+        rf = next((p for p in candidates if p and os.path.exists(p)), None)
+        if not rf:
+            raise FileNotFoundError("找不到評分標準檔案 (config/rubric.md)")
+        return rf, parse_rubric_file(rf)
+
+    def trigger_company_scan(
+        self,
+        mode: str,
+        company_name: Optional[str] = None,
+        force: bool = False,
+        channel_id: Optional[int] = None,
+        progress_message: Optional[discord.Message] = None,
+    ) -> tuple[bool, str]:
+        from .company_scan import build_single_company_target, build_tier1_targets
+
+        try:
+            rubric_file, active_config = self._resolve_rubric()
+        except Exception as e:
+            return False, f"❌ 無法載入評分標準：{e}"
+
+        try:
+            if mode == "single":
+                targets = [build_single_company_target(company_name or "")]
+                task_label = f"單一企業地毯搜 ({targets[0].display_name})"
+            else:
+                targets = build_tier1_targets()
+                if not targets:
+                    return False, "⚠️ 資料庫中尚無 Tier 1 企業資料，請先進行巡檢或使用單一企業地毯搜。"
+                task_label = f"Tier 1 地毯搜 ({len(targets)} 家)"
+        except Exception as e:
+            return False, f"❌ 建立掃描目標失敗：{e}"
+
+        with self.lock:
+            if self.fatal_halted:
+                return False, "🛑 系統先前已因致命異常終止運作，請檢查金鑰/API 狀態後重啟程式。"
+            if self.is_busy:
+                return False, f"⚠️ 系統目前正在執行「{self.current_task or '掃描任務'}」，請稍候或先中止後再試。"
+            self.is_busy = True
+            self.current_task = task_label
+            self.cancel_event.clear()
+
+        threading.Thread(
+            target=self._execute_company_scan,
+            args=(mode, targets, active_config, rubric_file, force, channel_id, progress_message),
+            daemon=True,
+        ).start()
+        return True, f"🚀 已啟動 **{task_label}**！"
+
+    def _execute_company_scan(
+        self,
+        mode: str,
+        targets,
+        active_config,
+        rubric_file: str,
+        force: bool,
+        channel_id: Optional[int],
+        progress_message: Optional[discord.Message],
+    ) -> None:
+        from .company_scan import run_company_scan
+        from .jev import JevFatalError
+        from .translator import TranslationFatalError
+
+        last_edit_ts = [0.0]
+
+        def _edit_progress(text: str, remove_view: bool = False) -> None:
+            if not progress_message or not _bot_loop:
+                return
+            now = time.time()
+            if not remove_view and (now - last_edit_ts[0]) < 3.0:
+                return
+            last_edit_ts[0] = now
+
+            async def _do_edit():
+                try:
+                    embed = discord.Embed(
+                        title="🔎 企業地毯式搜尋進度",
+                        description=text,
+                        color=0x3498DB if not remove_view else 0x2ECC71,
+                    )
+                    kwargs = {"embed": embed}
+                    if remove_view:
+                        kwargs["view"] = None
+                    await progress_message.edit(**kwargs)
+                except Exception:
+                    pass
+
+            try:
+                asyncio.run_coroutine_threadsafe(_do_edit(), _bot_loop)
+            except Exception:
+                pass
+
+        def _progress_cb(msg: str) -> None:
+            self.current_task = msg[:80]
+            _edit_progress(msg, remove_view=False)
+
+        def _send_final_embed(embed: discord.Embed) -> None:
+            if not _bot_instance or not _bot_instance.is_ready() or not _bot_loop:
+                return
+            target_cid = str(channel_id) if channel_id else (get_job_feed_channel_id() or _bot_channel_id)
+            if not target_cid or not str(target_cid).isdigit():
+                return
+
+            async def _do_send():
+                ch = _bot_instance.get_channel(int(target_cid))
+                if not ch:
+                    ch = await _bot_instance.fetch_channel(int(target_cid))
+                if ch:
+                    await ch.send(embed=embed)
+
+            try:
+                asyncio.run_coroutine_threadsafe(_do_send(), _bot_loop).result(timeout=15)
+            except Exception as e:
+                logger.warning(f"[CarpetScan] 發送摘要失敗: {e}")
+
+        try:
+            report = run_company_scan(
+                mode=mode,
+                targets=targets,
+                config=active_config,
+                rubric_file=rubric_file,
+                force=force,
+                cancel_event=self.cancel_event,
+                progress_cb=_progress_cb,
+            )
+            status_word = "⏹️ 已中止" if report.cancelled else "✅ 已完成"
+            _edit_progress(
+                f"{status_word}：**{report.target_display}**\n"
+                f"掃描 {report.targets_completed}/{report.targets_total} 家｜抓取 {report.total_scraped} 筆｜新達標 {len(report.newly_qualified)} 筆",
+                remove_view=True,
+            )
+            _send_final_embed(build_scan_report_embed(report))
+        except (JevFatalError, TranslationFatalError) as e:
+            logger.critical(f"[CarpetScan] 發生致命決策異常，立即停止運作: {e}")
+            with self.lock:
+                self.is_paused = True
+                self.fatal_halted = True
+                self.next_run = None
+            _edit_progress(f"🛑 致命異常終止：{e}", remove_view=True)
+            try:
+                from .notifier import DiscordNotifier
+                DiscordNotifier().notify_error(
+                    "JobMe 已終止運作 (地毯搜尋決策異常)",
+                    f"{e}\n\n已停止運作，請修正設定或額度後重啟。",
+                    domain="fatal_halt",
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            logger.error(f"[CarpetScan] 執行異常: {e}\n{tb}", exc_info=True)
+            _edit_progress(f"❌ 執行異常：{e}", remove_view=True)
+            try:
+                from .notifier import DiscordNotifier
+                DiscordNotifier().notify_error("企業地毯搜尋異常", f"{e}\n\nTraceback:\n{tb[-500:]}")
+            except Exception:
+                pass
+        finally:
+            with self.lock:
+                self.is_busy = False
+                self.current_task = ""
+                self.cancel_event.clear()
 
     def _execute_pipeline(self):
         from .jev import JevFatalError
@@ -485,6 +668,7 @@ class PipelineState:
         finally:
             with self.lock:
                 self.is_busy = False
+                self.current_task = ""
                 if not self.is_paused and not self.fatal_halted:
                     self.next_run = datetime.fromtimestamp(time.time() + self.interval_seconds)
 
@@ -630,6 +814,248 @@ class ControlPanelView(discord.ui.View):
             ephemeral=True,
         )
 
+    @discord.ui.button(
+        label="🏢 單一企業地毯搜",
+        style=discord.ButtonStyle.primary,
+        custom_id="jobme_btn_scan_company",
+        row=3,
+    )
+    async def btn_scan_company(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CompanyScanModal())
+
+    @discord.ui.button(
+        label="🏆 Tier 1 地毯搜",
+        style=discord.ButtonStyle.primary,
+        custom_id="jobme_btn_scan_tier1",
+        row=3,
+    )
+    async def btn_scan_tier1(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _send_tier1_confirm(interaction)
+
+
+def _clip_field_lines(lines: list[str], limit: int = 1024, suffix: str = "\n...（完整清單請下載 records.csv）") -> str:
+    if not lines:
+        return "無"
+    out: list[str] = []
+    cur_len = 0
+    for idx, line in enumerate(lines):
+        add_len = len(line) + (1 if out else 0)
+        remaining = len(lines) - idx - 1
+        reserve = len(suffix) if remaining > 0 else 0
+        if cur_len + add_len + reserve > limit:
+            if not out:
+                return line[: limit - 3] + "..."
+            return "\n".join(out) + suffix
+        out.append(line)
+        cur_len += add_len
+    return "\n".join(out)
+
+
+def build_scan_report_embed(report) -> discord.Embed:
+    """Build Discord summary embed for single-company or Tier 1 carpet scan."""
+    prefix = "⏹️ [已中止] " if report.cancelled else "✅ "
+    if report.mode == "single":
+        title = f"{prefix}企業地毯搜：{report.target_display}"
+    else:
+        title = f"{prefix}Tier 1 地毯搜 ({report.targets_completed}/{report.targets_total} 家)"
+
+    color = 0xE67E22 if (report.cancelled or report.failed_platforms) else 0x2ECC71
+    embed = discord.Embed(title=title, color=color)
+
+    if report.mode == "single" and report.search_aliases:
+        embed.add_field(
+            name="🔎 搜尋比對別名",
+            value=", ".join(report.search_aliases[:8])[:1024],
+            inline=False,
+        )
+
+    plat_lines = [f"• **{p.upper()}**: {cnt} 筆" for p, cnt in report.counts_by_platform.items()]
+    if report.failed_platforms:
+        plat_lines.append(f"⚠️ 受阻/異常平台：{', '.join(report.failed_platforms)}")
+    embed.add_field(name="🌐 各平台抓取統計", value=_clip_field_lines(plat_lines), inline=False)
+
+    funnel_text = (
+        f"• 掃描目標：`{report.targets_completed}/{report.targets_total}` 家（耗時 `{report.elapsed_seconds}s`）\n"
+        f"• 跳過已評分/排除舊缺：`{report.total_skipped_seen}` 筆\n"
+        f"• 新抓/待重檢：`{report.total_scraped}` 筆 → 硬篩通過：`{report.total_hard_passed}` 筆\n"
+        f"• Stage 1 通過：`{report.stage1_passed}` 筆（排除 `{report.stage1_rejected}` 筆）\n"
+        f"• 本次新達標：`{len(report.newly_qualified)}` 筆"
+    )
+    embed.add_field(name="📊 篩選漏斗", value=funnel_text, inline=False)
+
+    new_lines = [
+        f"🎯 `[{round(s.total_score, 1)}分]` [{s.job.title[:32]}](<{s.job.url}>) @ {s.job.company[:14]} ({s.job.platform.upper()})"
+        for s in sorted(report.newly_qualified, key=lambda x: x.total_score, reverse=True)
+    ]
+    embed.add_field(name=f"🎯 本次新達標 ({len(report.newly_qualified)} 筆)", value=_clip_field_lines(new_lines), inline=False)
+
+    if report.mode == "single":
+        below_sorted = sorted(report.below_threshold_scored, key=lambda x: x.total_score, reverse=True)[:10]
+        below_lines = [
+            f"• `[{round(s.total_score, 1)}分]` [{s.job.title[:32]}](<{s.job.url}>) ({s.job.platform.upper()})"
+            for s in below_sorted
+        ]
+        if len(report.below_threshold_scored) > 10:
+            below_lines.append(f"...另 {len(report.below_threshold_scored) - 10} 筆請見 CSV")
+        embed.add_field(
+            name=f"📋 已評分但未達通知門檻 ({len(report.below_threshold_scored)} 筆)",
+            value=_clip_field_lines(below_lines),
+            inline=False,
+        )
+
+        exist_sorted = report.existing_qualified[:10]
+        exist_lines = [
+            f"⭐ `[{round(float(x['total_score']), 1)}分]` [{x['title'][:32]}](<{x['url']}>) ({str(x['platform']).upper()})"
+            for x in exist_sorted
+        ]
+        embed.add_field(
+            name=f"📚 資料庫既有達標紀錄 ({len(report.existing_qualified)} 筆)",
+            value=_clip_field_lines(exist_lines),
+            inline=False,
+        )
+
+    if report.degradations:
+        embed.add_field(
+            name="⚠️ 降級通知",
+            value=_clip_field_lines([f"• {d}" for d in report.degradations]),
+            inline=False,
+        )
+
+    embed.set_footer(text=f"JobMe 企業地毯搜 • {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    return embed
+
+
+class ScanProgressView(discord.ui.View):
+    """Live progress view with cooperative cancel button."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="⏹️ 中止地毯搜尋",
+        style=discord.ButtonStyle.danger,
+        custom_id="jobme_btn_stop_scan",
+    )
+    async def btn_stop_scan(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ok, msg = state.request_cancel()
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class CompanyScanModal(discord.ui.Modal, title="🏢 單一企業地毯式搜尋"):
+    company_input = discord.ui.TextInput(
+        label="目標企業名稱（可用逗號加別名）",
+        placeholder="例如：聯發科、NVIDIA、Google, 科高",
+        required=True,
+        max_length=100,
+    )
+    force_input = discord.ui.TextInput(
+        label="強制重評已看過職缺？（選填）",
+        placeholder="輸入 yes 強制重評，留空則跳過已評分舊缺",
+        required=False,
+        max_length=10,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        with state.lock:
+            if state.fatal_halted:
+                await interaction.response.send_message("🛑 系統先前已因致命異常終止運作，請先檢查並重啟程式。", ephemeral=True)
+                return
+            if state.is_busy:
+                await interaction.response.send_message(f"⚠️ 系統目前正在執行「{state.current_task or '掃描任務'}」，請稍候或先中止後再試。", ephemeral=True)
+                return
+
+        comp = self.company_input.value.strip()
+        force = self.force_input.value.strip().lower() in ("yes", "y", "true", "1", "是")
+
+        progress_embed = discord.Embed(
+            title="🔎 企業地毯式搜尋進度",
+            description=f"🚀 準備開始掃描 **{comp}**（全 5 站、無職類限制、依地區+實習雙軌）...",
+            color=0x3498DB,
+        )
+        await interaction.response.send_message(embed=progress_embed, view=ScanProgressView())
+        prog_msg = await interaction.original_response()
+
+        ok, msg = state.trigger_company_scan(
+            mode="single",
+            company_name=comp,
+            force=force,
+            channel_id=interaction.channel_id,
+            progress_message=prog_msg,
+        )
+        if not ok:
+            try:
+                await prog_msg.edit(embed=discord.Embed(title="❌ 無法啟動掃描", description=msg, color=0xE74C3C), view=None)
+            except Exception:
+                pass
+
+
+class ConfirmTier1ScanView(discord.ui.View):
+    """Confirmation prompt before running batch Tier 1 carpet scan."""
+
+    def __init__(self, force: bool = False):
+        super().__init__(timeout=180)
+        self.force = force
+
+    @discord.ui.button(
+        label="🚀 確認開始 Tier 1 地毯搜",
+        style=discord.ButtonStyle.danger,
+        custom_id="jobme_btn_confirm_tier1",
+    )
+    async def btn_confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        with state.lock:
+            if state.fatal_halted:
+                await interaction.response.send_message("🛑 系統先前已因致命異常終止運作，請重啟程式。", ephemeral=True)
+                return
+            if state.is_busy:
+                await interaction.response.send_message(f"⚠️ 系統目前正在執行「{state.current_task or '掃描任務'}」，請稍候再試。", ephemeral=True)
+                return
+
+        progress_embed = discord.Embed(
+            title="🔎 企業地毯式搜尋進度",
+            description="🚀 正在初始化 **Tier 1 全體企業地毯搜**（全 5 站、無職類限制）...",
+            color=0x3498DB,
+        )
+        await interaction.response.send_message(embed=progress_embed, view=ScanProgressView())
+        prog_msg = await interaction.original_response()
+
+        ok, msg = state.trigger_company_scan(
+            mode="tier1",
+            force=self.force,
+            channel_id=interaction.channel_id,
+            progress_message=prog_msg,
+        )
+        if not ok:
+            try:
+                await prog_msg.edit(embed=discord.Embed(title="❌ 無法啟動掃描", description=msg, color=0xE74C3C), view=None)
+            except Exception:
+                pass
+
+    @discord.ui.button(
+        label="取消",
+        style=discord.ButtonStyle.secondary,
+        custom_id="jobme_btn_cancel_tier1",
+    )
+    async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message("已取消 Tier 1 地毯搜。", ephemeral=True)
+
+
+async def _send_tier1_confirm(interaction: discord.Interaction, force: bool = False) -> None:
+    from .company_scan import build_tier1_targets
+
+    targets = build_tier1_targets()
+    if not targets:
+        await interaction.response.send_message("⚠️ 資料庫目前尚無 Tier 1 企業資料。", ephemeral=True)
+        return
+    preview = "、".join(t.display_name for t in targets[:8])
+    await interaction.response.send_message(
+        f"🏆 **即將對資料庫既有 Tier 1 企業執行全 5 站地毯搜尋**\n"
+        f"• 去重後目標：**{len(targets)} 家**（含 {preview}...）\n"
+        f"• 條件：僅套用地區 + 實習雙軌 + 排除關鍵字（拔除職類限制）\n"
+        f"• 預估耗時約 15–30 分鐘，過程中可隨時點進度訊息上的 `⏹️ 中止地毯搜尋`。",
+        view=ConfirmTier1ScanView(force=force),
+        ephemeral=True,
+    )
+
 
 class ConfirmClearHistoryView(discord.ui.View):
     """Two-step confirmation dialog to safely clear database history."""
@@ -696,7 +1122,7 @@ def build_status_embed() -> discord.Embed:
     """Build standardized status card for JobMe."""
     status_str = "🟢 正常監控中" if not state.is_paused else "⏸️ 已暫停"
     if state.is_busy:
-        status_str += " (🚀 巡檢中...)"
+        status_str += f" (🚀 {state.current_task or '巡檢中...'})"
 
     interval_desc = f"{state.interval_seconds // 60} 分鐘 ({state.interval_seconds}s)"
     last_str = state.last_run.strftime("%Y-%m-%d %H:%M:%S") if state.last_run else "尚未執行"
@@ -728,6 +1154,7 @@ def setup_bot(bot_token: str, channel_id: Optional[str] = None) -> commands.Bot:
         try:
             bot.add_view(ControlPanelView())
             bot.add_view(ConfirmClearHistoryView())
+            bot.add_view(ScanProgressView())
             bot.add_dynamic_items(FavoriteButton, RemoveFavoriteButton)
             synced = await bot.tree.sync()
             logger.info(f"✅ Discord 斜線指令已同步：{len(synced)} 個指令")
@@ -793,6 +1220,68 @@ def setup_bot(bot_token: str, channel_id: Optional[str] = None) -> commands.Bot:
             embed = build_status_embed()
             view = ControlPanelView()
             await interaction.response.send_message(embed=embed, view=view)
+
+    @bot.tree.command(name="scan", description="對單一企業或 Tier 1 名單執行全平台地毯式實習搜尋")
+    @app_commands.describe(
+        mode="掃描模式 (company: 單一企業, tier1: 全體 Tier 1, stop: 中止目前掃描)",
+        company="目標企業名稱（支援逗號填寫別名；mode=company 時選填，留空將開啟輸入視窗）",
+        force="是否強制重評已看過/已排除之職缺（預設 False）",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="單一企業 (company)", value="company"),
+            app_commands.Choice(name="全體 Tier 1 (tier1)", value="tier1"),
+            app_commands.Choice(name="中止目前掃描 (stop)", value="stop"),
+        ]
+    )
+    async def cmd_scan(
+        interaction: discord.Interaction,
+        mode: str = "company",
+        company: Optional[str] = None,
+        force: bool = False,
+    ):
+        if mode == "stop":
+            _ok, msg = state.request_cancel()
+            await interaction.response.send_message(msg, ephemeral=True)
+            return
+
+        if mode == "tier1":
+            await _send_tier1_confirm(interaction, force=force)
+            return
+
+        if not company or not company.strip():
+            await interaction.response.send_modal(CompanyScanModal())
+            return
+
+        with state.lock:
+            if state.fatal_halted:
+                await interaction.response.send_message("🛑 系統先前已因致命異常終止運作，請重啟程式。", ephemeral=True)
+                return
+            if state.is_busy:
+                await interaction.response.send_message(f"⚠️ 系統目前正在執行「{state.current_task or '掃描任務'}」，請稍候或先中止後再試。", ephemeral=True)
+                return
+
+        comp = company.strip()
+        progress_embed = discord.Embed(
+            title="🔎 企業地毯式搜尋進度",
+            description=f"🚀 準備開始掃描 **{comp}**（全 5 站、無職類限制、依地區+實習雙軌）...",
+            color=0x3498DB,
+        )
+        await interaction.response.send_message(embed=progress_embed, view=ScanProgressView())
+        prog_msg = await interaction.original_response()
+
+        ok, msg = state.trigger_company_scan(
+            mode="single",
+            company_name=comp,
+            force=force,
+            channel_id=interaction.channel_id,
+            progress_message=prog_msg,
+        )
+        if not ok:
+            try:
+                await prog_msg.edit(embed=discord.Embed(title="❌ 無法啟動掃描", description=msg, color=0xE74C3C), view=None)
+            except Exception:
+                pass
 
     return bot
 

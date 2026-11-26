@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 import requests
 from bs4 import BeautifulSoup
 
@@ -74,23 +74,7 @@ def scrape_yourator_jobs(
                             continue
 
                         page_new_count += 1
-                        company_info = item.get("company", {})
-                        company_name = company_info.get("brand") or company_info.get("enName", "未知公司")
-                        path = item.get("path", "")
-                        job_url = f"{BASE_URL}{path}" if path.startswith("/") else path
-
-                        raw_loc = item.get("location") or reg or "未提供"
-                        raw_salary = item.get("salary") or "面議"
-                        job = Job(
-                            platform="yourator",
-                            job_id=jid,
-                            title=item.get("name", ""),
-                            company=company_name,
-                            location=raw_loc,
-                            salary=raw_salary,
-                            url=job_url,
-                            tags=item.get("tags") or [],
-                        )
+                        job = _parse_yourator_item(item, default_loc=reg or "未提供")
                         found_jobs.append(job)
                         if scrape_limit and len(found_jobs) >= scrape_limit:
                             return found_jobs[:scrape_limit]
@@ -111,6 +95,83 @@ def scrape_yourator_jobs(
                 except Exception as e:
                     logger.error(f"Error scraping Yourator for '{kw}' on page {page}: {e}")
                     break
+
+    return found_jobs
+
+
+def _parse_yourator_item(item: dict, default_loc: str = "未提供") -> Job:
+    jid = str(item.get("id"))
+    company_info = item.get("company", {})
+    company_name = company_info.get("brand") or company_info.get("enName", "未知公司")
+    path = item.get("path", "")
+    job_url = f"{BASE_URL}{path}" if path.startswith("/") else path
+    raw_loc = item.get("location") or default_loc
+    raw_salary = item.get("salary") or "面議"
+    return Job(
+        platform="yourator",
+        job_id=jid,
+        title=item.get("name", ""),
+        company=company_name,
+        location=raw_loc,
+        salary=raw_salary,
+        url=job_url,
+        tags=item.get("tags") or [],
+    )
+
+
+def scrape_yourator_for_company(
+    target: Any,
+    config: RubricConfig,
+    should_skip_fn: Optional[Callable[[str, str], bool]] = None,
+    max_pages: int = 2,
+) -> List[Job]:
+    """Carpet-search Yourator for a single CompanyTarget (native intern + untagged title intern)."""
+    from ..company_scan import company_matches_target, is_internship_job
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+    })
+
+    found_jobs: List[Job] = []
+    seen_ids = set()
+
+    for query in target.search_queries:
+        for is_native_intern in (True, False):
+            for page in range(1, max_pages + 1):
+                params: dict = {"page": page, "term[]": query}
+                if is_native_intern:
+                    params["position[]"] = "intern"
+                resp = session.get(f"{BASE_URL}/api/v4/jobs", params=params, timeout=10)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Yourator HTTP {resp.status_code} ({query})")
+
+                data = resp.json().get("payload", {})
+                job_list = data.get("jobs", [])
+                if not job_list:
+                    break
+
+                for item in job_list:
+                    jid = str(item.get("id"))
+                    if not jid or jid in seen_ids:
+                        continue
+                    job = _parse_yourator_item(item)
+                    if not company_matches_target(job.company, target):
+                        continue
+                    if not is_internship_job(job, from_native_intern_filter=is_native_intern):
+                        continue
+                    seen_ids.add(jid)
+                    if should_skip_fn and should_skip_fn("yourator", jid):
+                        continue
+                    found_jobs.append(job)
+
+                if not data.get("hasMore", False):
+                    break
+                time.sleep(0.5)
 
     return found_jobs
 

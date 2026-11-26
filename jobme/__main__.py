@@ -240,6 +240,9 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="API 伺服器主機 (預設: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="API 伺服器埠號 (預設: 8000)")
     parser.add_argument("--no-api", action="store_true", help="常駐模式 (--daemon) 下不啟動背景 API 伺服器")
+    parser.add_argument("--scan-company", default=None, help="對單一企業執行全平台地毯式實習搜尋")
+    parser.add_argument("--scan-tier1", action="store_true", help="對資料庫既有 Tier 1 企業執行地毯式實習搜尋")
+    parser.add_argument("--force", action="store_true", help="搭配 --scan-* 使用，強制重評已看過之職缺")
     args = parser.parse_args()
 
     # Clear history if requested
@@ -284,6 +287,37 @@ def main():
     # Handle --retier re-calibration
     if args.retier:
         handle_retier(config, rubric_file, args.limit)
+        return
+
+    # Handle targeted company carpet scan CLI
+    if args.scan_company or args.scan_tier1:
+        from .company_scan import build_single_company_target, build_tier1_targets, run_company_scan
+        active_plats = [p.strip().lower() for p in args.platforms.split(",")]
+        if args.scan_company:
+            mode = "single"
+            targets = [build_single_company_target(args.scan_company, db_path=args.db)]
+        else:
+            mode = "tier1"
+            targets = build_tier1_targets(db_path=args.db)
+            if args.limit and args.limit > 0:
+                targets = targets[: args.limit]
+        report = run_company_scan(
+            mode=mode,
+            targets=targets,
+            config=config,
+            rubric_file=rubric_file,
+            db_path=args.db,
+            profile_path=args.profile,
+            active_platforms=active_plats,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+        print(
+            f"✅ 企業地毯搜完成 ({report.target_display}) | 掃描 {report.targets_completed}/{report.targets_total} 家 | "
+            f"抓取 {report.total_scraped} | 硬篩通過 {report.total_hard_passed} | "
+            f"Stage1 通過 {report.stage1_passed} (排除 {report.stage1_rejected}) | "
+            f"新達標 {len(report.newly_qualified)} | 既有達標 {len(report.existing_qualified)}"
+        )
         return
 
     # Determine execution interval

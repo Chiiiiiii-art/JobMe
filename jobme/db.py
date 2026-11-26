@@ -468,4 +468,65 @@ def remove_favorite(platform: str, job_id: str, db_path: str = DEFAULT_DB_PATH) 
         return cur.rowcount > 0
 
 
+def get_companies_by_tier(tier: str = "Tier 1", db_path: str = DEFAULT_DB_PATH) -> list[dict]:
+    """Return cached company profiles matching the requested tier."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='company_profiles'"
+        ).fetchone()
+        if not tbl:
+            return []
+        cur = conn.execute(
+            """
+            SELECT name, official_name, tier, is_listed, capital_twd, basis
+            FROM company_profiles
+            WHERE tier = ?
+            ORDER BY name
+            """,
+            (tier,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_job_status(platform: str, job_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[str]:
+    """Return jobs.status for (platform, job_id) or None if unseen."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "SELECT status FROM jobs WHERE platform = ? AND job_id = ? LIMIT 1",
+            (platform, str(job_id)),
+        )
+        row = cur.fetchone()
+        return row["status"] if row else None
+
+
+def get_company_qualified_jobs(
+    match_fn,
+    notify_threshold: float,
+    db_path: str = DEFAULT_DB_PATH,
+    limit: int = 20,
+) -> list[dict]:
+    """Return previously evaluated qualified jobs whose company matches match_fn."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            SELECT j.platform, j.job_id, j.title, j.company, j.location, j.salary, j.url,
+                   e.total_score, e.evaluated_at, pf.fit_level
+            FROM jobs j
+            JOIN evaluations e ON j.platform = e.platform AND j.job_id = e.job_id
+            LEFT JOIN profile_fits pf ON j.platform = pf.platform AND j.job_id = pf.job_id
+            WHERE e.total_score >= ?
+            ORDER BY e.total_score DESC, e.evaluated_at DESC
+            """,
+            (float(notify_threshold),),
+        )
+        results: list[dict] = []
+        for row in cur.fetchall():
+            if match_fn(row["company"] or ""):
+                results.append(dict(row))
+                if limit > 0 and len(results) >= limit:
+                    break
+        return results
 
