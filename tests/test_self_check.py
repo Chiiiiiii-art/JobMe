@@ -251,6 +251,12 @@ def test_company_enricher():
     prof_foreign = enricher.enrich_company(job_foreign)
     assert prof_foreign.tier == "Tier 2", f"Expected Tier 2 for foreign tag, got {prof_foreign.tier}"
 
+    # 4b. TPEx exact match & g0v active-over-dissolved preference (PChome regression)
+    prof_pchome = enricher.enrich_company("PChome Online 網路家庭")
+    assert prof_pchome.is_listed is True, f"PChome must match TPEx listed, got {prof_pchome}"
+    assert prof_pchome.tier == "Tier 2", f"Expected Tier 2 for PChome, got {prof_pchome.tier}"
+    assert "網路家庭國際資訊" in prof_pchome.official_name
+
     # 5. English state serialization
     state_snippet = prof_cathay.to_english_state()
     assert "Tier 1" in state_snippet
@@ -467,6 +473,67 @@ def test_csv_exporter():
     print("  -> CSV exporter passed!")
 
 
+def test_cake_and_104_regressions():
+    print("Testing Cake card isolation & 104 Playwright 403 fallback...")
+    from unittest.mock import MagicMock, patch
+    from bs4 import BeautifulSoup
+    from jobme.scrapers.browser_scrapers import BrowserScraperManager
+
+    # 1. Cake outer wrapper/list must NOT bleed company/location across cards
+    cake_html = """
+    <html><body>
+      <div class="wrapper outer">
+        <div class="E7HalG_list">
+          <div class="_szW4W_container">
+            <a href="/companies/google">Google</a>
+            <h2><a href="/companies/google/jobs/j-google">SWE Intern</a></h2>
+            <a href="/jobs/in-Taipei-Taiwan">台北市, 台灣</a>
+          </div>
+          <div class="_szW4W_container">
+            <a href="/companies/pt-metro">PT Metro</a>
+            <h2><a href="/companies/pt-metro/jobs/j-indo">Accounting Intern</a></h2>
+            <a href="/jobs/in-Jakarta-Indonesia">Jakarta, Indonesia</a>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    parsed = BrowserScraperManager._parse_cake_soup(BeautifulSoup(cake_html, "html.parser"))
+    assert len(parsed) == 2, f"Expected 2 Cake jobs, got {len(parsed)}"
+    assert parsed[0].company == "Google" and parsed[0].location == "台北市, 台灣"
+    assert parsed[1].company == "PT Metro", f"Company bled from card 1: {parsed[1].company}"
+    assert parsed[1].location == "Jakarta, Indonesia", f"Location bled across cards: {parsed[1].location}"
+
+    # 2. 104 HTTP 403 fast-path failure must trigger Playwright fallback (fast_path_ok must stay False)
+    cfg = parse_rubric_file("rubric.example.md")
+    cfg.regions = ["台北市"]
+    mgr = BrowserScraperManager()
+    mock_page = MagicMock()
+    mock_page.title.return_value = "104人力銀行"
+    mock_page.locator.return_value.inner_text.return_value = "正常搜尋頁"
+    listeners = {}
+
+    def _on(evt, fn):
+        listeners[evt] = fn
+
+    def _goto(_url, **_kw):
+        if "response" in listeners:
+            resp = MagicMock(url="https://www.104.com.tw/jobs/search/api/jobs?area=6001001000", status=200)
+            resp.json.return_value = {
+                "metadata": {"pagination": {"lastPage": 1}},
+                "data": [{"jobNo": "abc99", "jobName": "AI Intern", "custName": "TSMC", "jobAddrNoDesc": "台北市", "salaryDesc": "面議", "link": {"job": "//www.104.com.tw/job/abc99"}, "appearDate": "20261214"}],
+            }
+            listeners["response"](resp)
+
+    mock_page.on.side_effect = _on
+    mock_page.goto.side_effect = _goto
+    with patch("requests.get", return_value=MagicMock(status_code=403, text="Forbidden")):
+        jobs_104 = mgr._scrape_104(mock_page, cfg, is_seen_fn=None, scrape_limit=5)
+    assert len(jobs_104) == 1 and jobs_104[0].job_id == "abc99", f"Playwright fallback must run on 403, got {jobs_104}"
+    assert mock_page.remove_listener.called, "Must clean up response listener"
+    print("  -> Cake card isolation & 104 403 fallback passed!")
+
+
 if __name__ == "__main__":
     test_rubric_parser()
     test_dual_threshold_and_save_all()
@@ -476,4 +543,5 @@ if __name__ == "__main__":
     test_job_translator()
     test_jev_math_and_mock()
     test_csv_exporter()
+    test_cake_and_104_regressions()
     print("\n✅ All self-checks passed successfully!")

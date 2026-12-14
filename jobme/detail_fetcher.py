@@ -41,6 +41,7 @@ class JobDetailFetcher:
         self.db_path = db_path
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+        self._last_cake_req: float = 0.0
 
     def _persist_to_db(self, *args, **kwargs) -> None:
         if args and isinstance(args[0], Job):
@@ -250,44 +251,57 @@ class JobDetailFetcher:
         if not job.url:
             return job
         try:
+            import time
+            elapsed = time.time() - self._last_cake_req
+            if elapsed < 1.2:
+                time.sleep(1.2 - elapsed)
+            self._last_cake_req = time.time()
             r = self.session.get(job.url, timeout=10)
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                script = soup.find("script", id="__NEXT_DATA__")
-                if script:
-                    data = json.loads(script.string)
-                    job_data = data.get("props", {}).get("pageProps", {}).get("job", {})
-                    desc_html = job_data.get("description", "")
-                    req_html = job_data.get("requirements", "")
+            if r.status_code == 429:
+                wait_sec = min(float(r.headers.get("Retry-After", 5.0) or 5.0), 15.0)
+                logger.warning(f"[DetailFetcher] Cake 遭遇 429 限流，暫停 {wait_sec:.1f} 秒重試 ({job.job_id})")
+                time.sleep(wait_sec)
+                self._last_cake_req = time.time()
+                r = self.session.get(job.url, timeout=10)
+            if r.status_code != 200:
+                logger.warning(f"[DetailFetcher] Cake 詳情請求失敗 HTTP {r.status_code} ({job.job_id})")
+                return job
+            soup = BeautifulSoup(r.text, "html.parser")
+            script = soup.find("script", id="__NEXT_DATA__")
+            if script:
+                data = json.loads(script.string)
+                job_data = data.get("props", {}).get("pageProps", {}).get("job", {})
+                desc_html = job_data.get("description", "")
+                req_html = job_data.get("requirements", "")
 
-                    parts = []
-                    if desc_html:
-                        parts.append("【工作內容】\n" + BeautifulSoup(desc_html, "html.parser").get_text("\n", strip=True))
-                    if req_html:
-                        parts.append("【條件要求】\n" + BeautifulSoup(req_html, "html.parser").get_text("\n", strip=True))
-                    tags = job_data.get("tags", [])
-                    if tags:
-                        parts.append("【技能標籤】\n" + "、".join(tags))
+                parts = []
+                if desc_html:
+                    parts.append("【工作內容】\n" + BeautifulSoup(desc_html, "html.parser").get_text("\n", strip=True))
+                if req_html:
+                    parts.append("【條件要求】\n" + BeautifulSoup(req_html, "html.parser").get_text("\n", strip=True))
+                tags = job_data.get("tags", [])
+                if tags:
+                    parts.append("【技能標籤】\n" + "、".join(tags))
 
-                    comp_data = data.get("props", {}).get("pageProps", {}).get("company", {}) or job_data.get("company", {})
-                    # Prioritize registered company/legalName over event title e.g. comp_data.get("company")
-                    c_name = comp_data.get("company") or comp_data.get("legalName") or comp_data.get("legal_name") or comp_data.get("name")
-                    if c_name and len(c_name) > 1:
-                        clean_c = re.split(r"\s*[|｜]\s*", str(c_name))[0].strip()
-                        job.company = clean_c or str(c_name).strip()
+                comp_data = data.get("props", {}).get("pageProps", {}).get("company", {}) or job_data.get("company", {})
+                # Prioritize registered company/legalName over event title e.g. comp_data.get("company")
+                c_name = comp_data.get("company") or comp_data.get("legalName") or comp_data.get("legal_name") or comp_data.get("name")
+                if c_name and len(c_name) > 1:
+                    clean_c = re.split(r"\s*[|｜]\s*", str(c_name))[0].strip()
+                    job.company = clean_c or str(c_name).strip()
 
-                    raw_locs = job_data.get("locations") or []
-                    loc_names = []
-                    for loc_item in raw_locs:
-                        if isinstance(loc_item, dict):
-                            ln = (loc_item.get("full_name") or loc_item.get("full_name_en") or "").strip()
-                            if ln and ln not in loc_names:
-                                loc_names.append(ln)
-                    if loc_names:
-                        job.location = " / ".join(loc_names)
+                raw_locs = job_data.get("locations") or []
+                loc_names = []
+                for loc_item in raw_locs:
+                    if isinstance(loc_item, dict):
+                        ln = (loc_item.get("full_name") or loc_item.get("full_name_en") or "").strip()
+                        if ln and ln not in loc_names:
+                            loc_names.append(ln)
+                if loc_names:
+                    job.location = " / ".join(loc_names)
 
-                    job.description = clean_lines("\n\n".join(parts))
-                    self._persist_to_db(job)
+                job.description = clean_lines("\n\n".join(parts))
+                self._persist_to_db(job)
         except Exception as e:
             logger.warning(f"[DetailFetcher] Cake 擷取異常 ({job.job_id}): {e}")
         return job

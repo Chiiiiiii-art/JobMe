@@ -247,7 +247,7 @@ def main():
 
     # Clear history if requested
     if args.clear_history:
-        clear_db("jobs.db")
+        clear_db(args.db)
         clear_records("records.csv")
         logger.info("✅ 歷史紀錄已成功清空：jobs.db 與 records.csv 已重設，保留瀏覽器驗證 Cookie。")
         return
@@ -443,14 +443,15 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
         logger.info(f"載入求職者履歷背景：{profile_file} ({len(profile_text)} 字元)")
 
     # Init database and notifier
-    init_db("jobs.db")
+    db_path = getattr(args, "db", "jobs.db")
+    init_db(db_path)
     notifier = DiscordNotifier()
 
     ignore_seen = getattr(args, "ignore_seen", False)
     scrape_limit = getattr(args, "scrape_limit", 0)
 
     # Retrieve pending jobs from database (from prior runs or limited batches)
-    pending_db_jobs = [] if ignore_seen else get_pending_jobs("jobs.db")
+    pending_db_jobs = [] if ignore_seen else get_pending_jobs(db_path)
     pending_stage2_jobs = [j for j in pending_db_jobs if getattr(j, "status", "") == "pending_stage2"]
     pending_stage1_jobs = [j for j in pending_db_jobs if getattr(j, "status", "") == "pending_stage1"]
     if pending_stage2_jobs or pending_stage1_jobs:
@@ -467,7 +468,7 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
         if ("all" in active_platforms or p in active_platforms) and config.platforms.get(p, {}).get("enabled", True):
             counts_by_platform[p] = 0
     failed_platforms = []
-    seen_fn = None if ignore_seen else is_job_seen
+    seen_fn = None if ignore_seen else (lambda plat, jid: is_job_seen(plat, jid, db_path=db_path))
 
     # 1. Yourator (HTTP JSON API)
     if ("all" in active_platforms or "yourator" in active_platforms) and config.platforms.get("yourator", {}).get("enabled", True):
@@ -525,8 +526,8 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
 
     # Filter and Evaluate
     jev_client = JevClient(notifier=notifier)
-    enricher = CompanyEnricher(rubric_path=rubric_file, notifier=notifier)
-    translator = JobTranslator(notifier=notifier)
+    enricher = CompanyEnricher(db_path=db_path, rubric_path=rubric_file, notifier=notifier)
+    translator = JobTranslator(db_path=db_path, notifier=notifier)
 
     # Pre-translate profile once to avoid repetitive translation
     profile_en = translator.translate_text(profile_text) if profile_text else ""
@@ -536,10 +537,10 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
         # Apply hard filter
         passed, reject_reason = filter_job_hard(job, config)
         if passed:
-            save_job(job, status="pending_stage1")
+            save_job(job, status="pending_stage1", db_path=db_path)
             passed_jobs.append(job)
         else:
-            save_job(job, status="hard_rejected")
+            save_job(job, status="hard_rejected", db_path=db_path)
             logger.debug(f"硬篩排除 [{job.platform}] {job.title}: {reject_reason}")
 
     # Merge pending_stage1_jobs from DB that were deferred
@@ -554,7 +555,7 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
                 stage1_candidates.append(pj)
                 seen_cand_keys.add(k)
             else:
-                update_job_status(pj.platform, str(pj.job_id), "hard_rejected")
+                update_job_status(pj.platform, str(pj.job_id), "hard_rejected", db_path=db_path)
 
     logger.info(f"本地硬性條件篩選完成：{len(stage1_candidates)} 筆候選職缺進入 Stage 1 佇列。")
 
@@ -594,7 +595,7 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
                 raise JevFatalError(f"Profile Gatekeeper 評估異常 ({job.title} @ {job.company}): {e}") from e
 
             # Always save Jev profile evaluation details for user audit
-            save_profile_fit(job, fit_level, fit_conf, fit_probs)
+            save_profile_fit(job, fit_level, fit_conf, fit_probs, db_path=db_path)
             append_profile_fit_to_csv(job, fit_level, fit_conf, fit_probs)
 
             if fit_level in ("unrelated", "low"):
@@ -679,7 +680,7 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
             if should_archive:
                 all_scored_jobs.append(scored)
                 # Save score result to DB
-                save_evaluation(scored)
+                save_evaluation(scored, db_path=db_path)
             else:
                 logger.info("  ↳ [低於基本門檻] 僅記錄已讀快取，不留存評分明細與 CSV")
 
@@ -692,7 +693,7 @@ def run_pipeline(args, config: RubricConfig, rubric_file: str) -> None:
                 else:
                     sent = notifier.notify_job(scored)
                     if sent:
-                        mark_notified(job.platform, job.job_id)
+                        mark_notified(job.platform, job.job_id, db_path=db_path)
                         notified_count += 1
                         logger.info("  ↳ ✅ 已成功推播至 Discord!")
     except TranslationFatalError:

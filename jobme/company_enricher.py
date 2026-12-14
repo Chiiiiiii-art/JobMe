@@ -14,6 +14,7 @@ from .rubric import RubricConfig, get_tier_definitions
 
 logger = logging.getLogger("jobme.enricher")
 TWSE_API_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
+TPEX_API_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 G0V_SEARCH_URL = "https://company.g0v.ronny.tw/api/search"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
@@ -149,11 +150,16 @@ def extract_candidate_tokens(name: str) -> List[str]:
     if stripped_paren and stripped_paren not in tokens:
         tokens.append(stripped_paren)
 
-    # 2b. Extract contiguous Chinese phrases (>= 2 chars) when mixed with English
+    # 2b. Extract contiguous Chinese phrases (>= 2 chars) and ASCII brand blocks when mixed
     zh_blocks = re.findall(r"[\u4e00-\u9fff]{2,}", raw)
     for zb in zh_blocks:
         if zb not in tokens:
             tokens.append(zb)
+    if zh_blocks:
+        for ab in re.findall(r"[A-Za-z][A-Za-z0-9.\-& ]*[A-Za-z0-9]", raw):
+            ab_clean = ab.strip()
+            if len(ab_clean) >= 3 and ab_clean.lower() not in {"inc", "ltd", "llc", "corp", "taiwan"} and ab_clean not in tokens:
+                tokens.append(ab_clean)
 
 
     # 3. Strip legal suffixes to yield core brand names
@@ -327,44 +333,65 @@ class CompanyEnricher:
         except Exception as e:
             logger.warning(f"Failed to cache company profile for {prof.name}: {e}")
 
-    def _load_twse_data(self) -> List[Dict[str, Any]]:
-        if self._twse_cache is not None:
-            return self._twse_cache
-
-        cache_file = "twse_cache.json"
+    def _load_cached_json(self, cache_file: str, url: str, label: str) -> List[Dict[str, Any]]:
         if os.path.exists(cache_file):
             try:
-                mtime = os.path.getmtime(cache_file)
-                if (time.time() - mtime) < 7 * 86400:
+                if (time.time() - os.path.getmtime(cache_file)) < 7 * 86400:
                     with open(cache_file, "r", encoding="utf-8") as f:
-                        self._twse_cache = json.load(f)
-                        return self._twse_cache
+                        return json.load(f)
             except Exception:
                 pass
-
         try:
-            resp = requests.get(TWSE_API_URL, timeout=8)
+            resp = requests.get(url, timeout=8)
             if resp.status_code == 200:
                 data = resp.json()
-                self._twse_cache = data
                 with open(cache_file, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False)
                 return data
         except Exception as e:
-            logger.warning(f"Could not fetch TWSE data: {e}")
-
-        self._twse_cache = []
+            logger.warning(f"Could not fetch {label} data: {e}")
         return []
 
+    def _load_twse_data(self) -> List[Dict[str, Any]]:
+        if self._twse_cache is not None:
+            return self._twse_cache
+
+        combined: List[Dict[str, Any]] = []
+        for item in self._load_cached_json("twse_cache.json", TWSE_API_URL, "TWSE"):
+            combined.append({
+                "公司名稱": (item.get("公司名稱") or "").strip(),
+                "公司簡稱": (item.get("公司簡稱") or "").strip(),
+                "英文簡稱": (item.get("英文簡稱") or "").strip(),
+                "實收資本額": item.get("實收資本額") or "0",
+                "產業別": item.get("產業別", "Listed Industry"),
+                "市場": "TWSE 上市",
+            })
+        for item in self._load_cached_json("tpex_cache.json", TPEX_API_URL, "TPEx"):
+            combined.append({
+                "公司名稱": (item.get("CompanyName") or "").strip(),
+                "公司簡稱": (item.get("CompanyAbbreviation") or "").strip(),
+                "英文簡稱": (item.get("Symbol") or "").strip(),
+                "實收資本額": item.get("Paidin.Capital.NTDollars") or "0",
+                "產業別": item.get("SecuritiesIndustryCode", "OTC Listed Industry"),
+                "市場": "TPEx 上櫃",
+            })
+        self._twse_cache = combined
+        return combined
+
     def _match_twse(self, candidates: List[str]) -> Optional[Dict[str, Any]]:
-        """Exact match only between candidates and TWSE full/short names (no substring pollution)."""
+        """Exact match only between candidates and TWSE/TPEx full/short/symbol names (no substring pollution)."""
         twse_list = self._load_twse_data()
         cand_set = {c.strip().lower() for c in candidates if c.strip()}
         for item in twse_list:
-            full_name = (item.get("公司名稱") or "").strip()
-            short_name = (item.get("公司簡稱") or "").strip()
+            full_name = item.get("公司名稱", "")
+            short_name = item.get("公司簡稱", "")
+            en_sym = item.get("英文簡稱", "")
             # Exact equality match only!
-            if full_name.lower() in cand_set or (short_name and short_name.lower() in cand_set):
+            if (
+                full_name.lower() in cand_set
+                or (short_name and short_name.lower() in cand_set)
+                or (en_sym and en_sym.lower() in cand_set)
+            ):
                 raw_cap = item.get("實收資本額") or "0"
                 try:
                     capital = float(str(raw_cap).replace(",", ""))
@@ -375,41 +402,47 @@ class CompanyEnricher:
                     "short_name": short_name,
                     "capital": capital,
                     "industry": item.get("產業別", "Listed Industry"),
+                    "market": item.get("市場", "TWSE 上市"),
                 }
         return None
 
     def _match_g0v(self, candidates: List[str]) -> Optional[Dict[str, Any]]:
-        """Search g0v commercial registry with candidate names."""
+        """Search g0v commercial registry, preferring active entities and exact matches over dissolved namesakes."""
+        bad_markers = ("停業", "解散", "廢止", "撤銷")
+        best_match: Optional[Tuple[Tuple[int, int, float], Dict[str, Any]]] = None
+
         for cand in candidates:
             if len(cand) < 2:
                 continue
+            cand_clean = re.sub(r"[\(（].+?[\)）]", "", cand).strip()
             try:
                 resp = requests.get(G0V_SEARCH_URL, params={"q": cand}, timeout=4)
-                if resp.status_code == 200:
-                    data = resp.json().get("data", [])
-                    if data:
-                        first = data[0]
-                        legal_names = first.get("公司名稱")
-                        if isinstance(legal_names, list):
-                            legal_name = str(legal_names[0]) if legal_names else cand
-                        else:
-                            legal_name = str(legal_names or cand)
+                if resp.status_code != 200:
+                    continue
+                for item in resp.json().get("data", [])[:10]:
+                    legal_names = item.get("公司名稱")
+                    legal_name = str(legal_names[0] if isinstance(legal_names, list) and legal_names else (legal_names or cand)).strip()
+                    if not (cand_clean in legal_name or legal_name in cand_clean):
+                        continue
 
-                        raw_cap_str = first.get("實收資本額(元)") or first.get("資本總額(元)") or "0"
-                        capital_val = float(re.sub(r"[^\d.]", "", str(raw_cap_str)) or "0")
-                        status = first.get("公司狀況", "核准設立")
+                    raw_cap_str = item.get("實收資本額(元)") or item.get("資本總額(元)") or "0"
+                    capital_val = float(re.sub(r"[^\d.]", "", str(raw_cap_str)) or "0")
+                    status = str(item.get("公司狀況") or "核准設立")
+                    is_active = 1 if not any(b in status for b in bad_markers) else 0
+                    is_exact = 1 if (legal_name == cand or legal_name == cand_clean) else 0
+                    rank = (is_active, is_exact, capital_val)
 
-                        # If legal name matches one of candidates or has same core stem
-                        cand_clean = re.sub(r"[\(（].+?[\)）]", "", cand).strip()
-                        if cand_clean in legal_name or legal_name in cand_clean:
-                            return {
-                                "official_name": legal_name,
-                                "capital": capital_val,
-                                "status": status,
-                            }
+                    if best_match is None or rank > best_match[0]:
+                        best_match = (rank, {
+                            "official_name": legal_name,
+                            "capital": capital_val,
+                            "status": status,
+                        })
             except Exception:
                 pass
-        return None
+            if best_match and best_match[0][0] == 1 and best_match[0][1] == 1:
+                break
+        return best_match[1] if best_match else None
 
     def _search_deepseek(self, company_name: str) -> str:
         """
@@ -589,11 +622,12 @@ class CompanyEnricher:
             official_name = twse_info["official_name"]
             capital_twd = twse_info["capital"]
             evidence.append(
-                f"台灣證券交易所 (TWSE) 正式上市企業，產業別：{twse_info['industry']}，"
+                f"台灣公開上市櫃企業 ({twse_info.get('market', 'TWSE')})，產業別：{twse_info['industry']}，"
                 f"實收資本額：NT$ {capital_twd:,.0f}"
             )
 
         # g0v Commercial Registry (Exact/stem match)
+        g0v_info = None
         if not twse_matched:
             g0v_info = self._match_g0v(candidates)
             if g0v_info:

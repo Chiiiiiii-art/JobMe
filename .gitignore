@@ -201,9 +201,10 @@ records.csv
 favorites.csv
 profile_fits.csv
 twse_cache.json
+tpex_cache.json
 job_descriptions.md
 reports/
 
 # User-specific runtime configurations (Track .example.md only)
 config/profile.md
-config/rubric.md
+config/rubric.md

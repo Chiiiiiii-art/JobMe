@@ -163,9 +163,36 @@ class BrowserScraperManager:
         if not jobs:
             return
         if config.regions:
+            from . import __name__ as _pkg  # noqa: F401
             target_regions = [r.replace("臺", "台") for r in config.regions]
-            invalid_locs = [j for j in jobs if j.location and not any(r in j.location.replace("臺", "台") for r in target_regions)]
-            if len(invalid_locs) == len(jobs) and len(jobs) >= 5:
+            en_aliases = {
+                "台北市": ["taipei city", "taipei, taiwan", "taipei"],
+                "新北市": ["new taipei"],
+                "桃園市": ["taoyuan"],
+                "新竹市": ["hsinchu"],
+                "新竹縣": ["hsinchu"],
+                "台中市": ["taichung"],
+                "台南市": ["tainan"],
+                "高雄市": ["kaohsiung"],
+                "基隆市": ["keelung"],
+            }
+
+            def _loc_ok(loc_raw: str) -> bool:
+                loc_zh = loc_raw.replace("臺", "台")
+                loc_en = loc_zh.lower()
+                if any(r in loc_zh for r in target_regions):
+                    return True
+                for r in target_regions:
+                    aliases = en_aliases.get(r, [])
+                    check_en = loc_en.replace("new taipei", "") if r == "台北市" else loc_en
+                    if any(a in check_en for a in aliases):
+                        return True
+                # Cake global index mixes Taiwan and overseas jobs; don't abort batch if Taiwan jobs exist
+                return platform_name.lower() == "cake" and ("台灣" in loc_zh or "taiwan" in loc_en)
+
+            invalid_locs = [j for j in jobs if j.location and not _loc_ok(j.location)]
+            # ponytail: Cake's non-WAF index has no country filter so an entire page can legitimately be overseas; let filter_job_hard filter it.
+            if platform_name.lower() != "cake" and len(invalid_locs) == len(jobs) and len(jobs) >= 5:
                 err_msg = (
                     f"[{platform_name}] 回傳職缺地點嚴重偏離設定！\n"
                     f"共 {len(invalid_locs)}/{len(jobs)} 筆職缺不在指定地區 {config.regions}。\n"
@@ -265,6 +292,7 @@ class BrowserScraperManager:
                 logger.info(f"[104] 正在執行第 {b_idx + 1}/{len(area_batches)} 批區域檢索 (共 {len(area_str.split(','))} 個行政區代碼)...")
 
             fast_path_ok = False
+            api_failed = False
             try:
                 page_num = 1
                 stop_pagination = False
@@ -280,10 +308,8 @@ class BrowserScraperManager:
                         timeout=10,
                     )
                     if api_resp.status_code != 200:
-                        err_msg = f"[104] API 請求失敗 (狀態碼: {api_resp.status_code})，切換至 Playwright 瀏覽器引擎。"
-                        logger.warning(err_msg)
-                        if self.notifier and api_resp.status_code in (400, 401, 403, 500):
-                            self.notifier.notify_error("104 API 請求異常", f"{err_msg}\n回應: {api_resp.text[:300]}", platform="104")
+                        logger.warning(f"[104] API 請求失敗 (狀態碼: {api_resp.status_code})，切換至 Playwright 瀏覽器引擎。")
+                        api_failed = True
                         break
 
                     res_json = api_resp.json()
@@ -371,27 +397,27 @@ class BrowserScraperManager:
 
                     page_num += 1
 
-                fast_path_ok = True
+                if not api_failed:
+                    fast_path_ok = True
             except Exception as e:
                 logger.info(f"[104] 快速檢索第 {b_idx + 1} 批異常 ({e})，切換至 Playwright 瀏覽器引擎。")
 
             if not fast_path_ok:
                 # --- Fallback Path: Playwright Browser Automation for this batch ---
+                def handle_resp(r):
+                    if "/jobs/search/api/jobs" in r.url and r.status == 200:
+                        # 忽略未包含檢索條件之首頁推薦/全站推薦 API (ro=1)
+                        if "ro=1" in r.url and "jobcat" not in r.url and "area" not in r.url and "keyword" not in r.url:
+                            logger.info("[104] 忽略非檢索目標之預設推薦 API 回應 (ro=1)")
+                            return
+                        try:
+                            captured_api_data.append(r.json())
+                        except Exception:
+                            pass
+
+                captured_api_data = []
+                page.on("response", handle_resp)
                 try:
-                    captured_api_data = []
-
-                    def handle_resp(r):
-                        if "/jobs/search/api/jobs" in r.url and r.status == 200:
-                            # 忽略未包含檢索條件之首頁推薦/全站推薦 API (ro=1)
-                            if "ro=1" in r.url and "jobcat" not in r.url and "area" not in r.url and "keyword" not in r.url:
-                                logger.info("[104] 忽略非檢索目標之預設推薦 API 回應 (ro=1)")
-                                return
-                            try:
-                                captured_api_data.append(r.json())
-                            except Exception:
-                                pass
-
-                    page.on("response", handle_resp)
                     page_num = 1
                     stop_pagination = False
 
@@ -508,6 +534,9 @@ class BrowserScraperManager:
                                         published_at=appear_date,
                                     )
                                 )
+                                if scrape_limit and len(jobs) >= scrape_limit:
+                                    stop_pagination = True
+                                    break
 
                             if stop_pagination:
                                 break
@@ -516,7 +545,7 @@ class BrowserScraperManager:
                             logger.info(f"[104] 第 {page_num} 頁之職缺皆已入庫記錄，提早停止翻頁。")
                             break
 
-                        if page_items_count == 0 or page_num >= total_pages:
+                        if stop_pagination or page_items_count == 0 or page_num >= total_pages:
                             break
 
                         page_num += 1
@@ -524,6 +553,14 @@ class BrowserScraperManager:
                 except Exception as e:
                     logger.warning(f"Error scraping 104 with browser: {e}")
                     raise e
+                finally:
+                    try:
+                        page.remove_listener("response", handle_resp)
+                    except Exception:
+                        pass
+
+            if scrape_limit and len(jobs) >= scrape_limit:
+                break
 
         logger.info(f"[104] 檢索完成，共取得 {len(jobs)} 筆新職缺。")
         return jobs
@@ -568,109 +605,19 @@ class BrowserScraperManager:
                         raise RuntimeError(err_msg)
 
                     soup = BeautifulSoup(html, "html.parser")
-                    # Extract structured job entities from Next.js SSR payload when available (page 1 / full reload)
-                    entity_by_slug: Dict[str, dict] = {}
-                    next_script = soup.find("script", id="__NEXT_DATA__")
-                    if next_script and next_script.string:
-                        try:
-                            nd = json.loads(next_script.string)
-                            raw_ents = (
-                                nd.get("props", {})
-                                .get("pageProps", {})
-                                .get("initialState", {})
-                                .get("jobSearch", {})
-                                .get("entityByPathId", {})
-                            )
-                            for ent in raw_ents.values():
-                                if isinstance(ent, dict) and ent.get("path"):
-                                    entity_by_slug[str(ent["path"])] = ent
-                        except Exception:
-                            pass
-
-                    links = soup.find_all("a", href=re.compile(r"/(?:companies/[^/]+/)?jobs/([^/?]+)$"))
-                    if not links:
+                    parsed = self._parse_cake_soup(soup)
+                    if not parsed:
                         break
 
-                    for a in links:
-                        href = a.get("href", "")
-                        m = re.search(r"/(?:companies/([^/]+)/)?jobs/([^/?]+)", href)
-                        if not m:
+                    for job in parsed:
+                        if job.job_id in seen_slugs:
                             continue
-                        comp_slug, jid = m.group(1) or "", m.group(2)
-                        if not jid or jid in seen_slugs:
-                            continue
-                        seen_slugs.add(jid)
+                        seen_slugs.add(job.job_id)
 
-                        if is_seen_fn and is_seen_fn("cake", jid):
+                        if is_seen_fn and is_seen_fn("cake", job.job_id):
                             continue
 
-                        title = a.get_text(strip=True)
-                        if not title or len(title) < 2:
-                            continue
-
-                        parent = (
-                            a.find_parent("div", class_=re.compile(r"contentRow|JobSearchItem|Card|Item|item|wrapper"))
-                            or a.parent
-                        )
-                        comp_texts = [
-                            el.get_text(strip=True)
-                            for el in parent.find_all("a", href=re.compile(r"/companies/[^/]+$"))
-                            if el.get_text(strip=True)
-                        ] if parent else []
-                        ent = entity_by_slug.get(jid, {})
-                        ent_comp = ent.get("page", {}).get("name") if isinstance(ent.get("page"), dict) else ""
-                        raw_c = (comp_texts[0] if comp_texts else "") or ent_comp or comp_slug or "未知公司"
-                        # Clean company name from promotional/event subtitle (e.g. "公司名稱｜活動名稱")
-                        company = re.split(r"\s*[|｜]\s*", raw_c)[0].strip() or raw_c
-
-                        card_text = parent.get_text(separator=" \n ", strip=True) if parent else ""
-                        # Never default to "台北市": extract structured Cake location chips or SSR locations
-                        loc_links = [
-                            el.get_text(strip=True)
-                            for el in parent.find_all("a", href=re.compile(r"/jobs/in-"))
-                            if el.get_text(strip=True)
-                        ] if parent else []
-                        if loc_links:
-                            loc = " / ".join(dict.fromkeys(loc_links))
-                        elif isinstance(ent.get("locations"), list) and ent["locations"]:
-                            loc = " / ".join(str(x).strip() for x in ent["locations"] if str(x).strip()) or "未提供"
-                        else:
-                            loc = "未提供"
-                            for line in card_text.split("\n"):
-                                ls = line.strip()
-                                if any(c in ls for c in ["台北", "新北", "桃園", "新竹", "台中", "台南", "高雄", "Taipei", "Taoyuan", "Hsinchu", "Singapore", "Indonesia", "Vietnam", "Japan", "India"]):
-                                    loc = ls
-                                    break
-
-                        salary = "面議"
-                        for line in card_text.split("\n"):
-                            ls = line.strip()
-                            if any(s in ls for s in ["TWD", "USD", "IDR", "SGD", "VND", "時薪", "月薪", "面議", "NT$", "/ 小時", "/ 月"]):
-                                salary = ls
-                                break
-
-                        link = f"https://www.cake.me{href}" if href.startswith("/") else href
-
-                        card_tags = []
-                        if parent:
-                            for tag_el in parent.find_all(class_=re.compile(r"tag|Tag|Badge|badge|Label|label")):
-                                tag_txt = tag_el.get_text(strip=True)
-                                if tag_txt and tag_txt not in card_tags and len(tag_txt) < 30:
-                                    card_tags.append(tag_txt)
-
-                        jobs.append(
-                            Job(
-                                platform="cake",
-                                job_id=jid,
-                                title=title,
-                                company=company,
-                                location=loc,
-                                salary=salary,
-                                url=link,
-                                description="",
-                                tags=card_tags,
-                            )
-                        )
+                        jobs.append(job)
                         if scrape_limit and len(jobs) >= scrape_limit:
                             break
 
@@ -941,6 +888,30 @@ class BrowserScraperManager:
         )
 
     @staticmethod
+    def _find_cake_card_container(a_tag: Any) -> Any:
+        """Walk upward from a job link to the outermost ancestor holding only this job card."""
+        job_link_re = re.compile(r"/(?:companies/[^/]+/)?jobs/(?!in-)([^/?]+)$")
+        stop_class_re = re.compile(r"(?:^|_)(?:list|searchResults|SearchResults|wrapper|Wrapper|Layout)(?:$|_)")
+        card = a_tag.parent
+        cur = a_tag.parent
+        while cur and getattr(cur, "name", None) not in ("body", "html", "main", "[document]", None):
+            if cur.get("id") == "__next":
+                break
+            cls_str = " ".join(cur.get("class") or [])
+            if cls_str and stop_class_re.search(cls_str):
+                break
+            jids = set()
+            for x in cur.find_all("a", href=job_link_re):
+                m = job_link_re.search(x.get("href", ""))
+                if m:
+                    jids.add(m.group(1))
+            if len(jids) > 1:
+                break
+            card = cur
+            cur = cur.parent
+        return card
+
+    @staticmethod
     def _parse_cake_soup(soup: BeautifulSoup) -> List[Job]:
         entity_by_slug: Dict[str, dict] = {}
         page_company_name = ""
@@ -963,7 +934,7 @@ class BrowserScraperManager:
 
         parsed: List[Job] = []
         seen = set()
-        for a in soup.find_all("a", href=re.compile(r"/(?:companies/[^/]+/)?jobs/([^/?]+)$")):
+        for a in soup.find_all("a", href=re.compile(r"/(?:companies/[^/]+/)?jobs/(?!in-)([^/?]+)$")):
             href = a.get("href", "")
             m = re.search(r"/(?:companies/([^/]+)/)?jobs/([^/?]+)", href)
             if not m:
@@ -976,10 +947,7 @@ class BrowserScraperManager:
             if not title or len(title) < 2:
                 continue
 
-            parent = (
-                a.find_parent("div", class_=re.compile(r"contentRow|JobSearchItem|Card|Item|item|wrapper"))
-                or a.parent
-            )
+            parent = BrowserScraperManager._find_cake_card_container(a)
             comp_texts = [
                 el.get_text(strip=True)
                 for el in parent.find_all("a", href=re.compile(r"/companies/[^/]+$"))
